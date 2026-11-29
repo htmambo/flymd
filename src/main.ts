@@ -38,6 +38,11 @@ import {
   wysiwygV2HandleListTab,
   wysiwygV2DeleteTableRow,
   wysiwygV2DeleteTableColumn,
+  wysiwygV2InsertTableRowAbove,
+  wysiwygV2InsertTableRowBelow,
+  wysiwygV2InsertTableColumnLeft,
+  wysiwygV2InsertTableColumnRight,
+  wysiwygV2IsHeaderCell,
 } from './wysiwyg/v2/facade'
 import { setWysiwygPreload } from './wysiwyg/v2/silentTransition'
 // Tauri 插件（v2）
@@ -1281,16 +1286,52 @@ async function buildBuiltinContextMenuItems(ctx: ContextMenuContext): Promise<Co
     }
   } catch {}
 
-  // 所见模式：表格右键菜单（删除行/列）
+  // 所见模式：表格右键菜单（添加行/列、删除行/列）
   try {
     if (ctx.mode === 'wysiwyg') {
       const target = ctx.targetElement as HTMLElement | undefined | null
       const cell = target?.closest?.('td,th') as HTMLElement | null
       if (cell) {
+        // 表头行上方无法插入行（GFM 要求表头行为首行）——与命令守卫同源判定
+        const isHeaderCell = wysiwygV2IsHeaderCell(cell)
+        const addRowAboveDisabledTip = t('ctx.table.addRowAboveDisabled') || '表头行上方无法添加行'
+        items.push({
+          label: t('ctx.table.addRowAbove') || '添加行（上方）',
+          icon: '➕',
+          tooltip: isHeaderCell ? addRowAboveDisabledTip : '在当前行上方插入一行',
+          disabled: isHeaderCell,
+          onClick: (c) => {
+            try { wysiwygV2InsertTableRowAbove((c.targetElement as any) || null) } catch {}
+          },
+        })
+        items.push({
+          label: t('ctx.table.addRowBelow') || '添加行（下方）',
+          icon: '➕',
+          tooltip: '在当前行下方插入一行',
+          onClick: (c) => {
+            try { wysiwygV2InsertTableRowBelow((c.targetElement as any) || null) } catch {}
+          },
+        })
+        items.push({
+          label: t('ctx.table.addColumnLeft') || '添加列（左侧）',
+          icon: '⬅️',
+          tooltip: '在当前列左侧插入一列',
+          onClick: (c) => {
+            try { wysiwygV2InsertTableColumnLeft((c.targetElement as any) || null) } catch {}
+          },
+        })
+        items.push({
+          label: t('ctx.table.addColumnRight') || '添加列（右侧）',
+          icon: '➡️',
+          tooltip: '在当前列右侧插入一列',
+          onClick: (c) => {
+            try { wysiwygV2InsertTableColumnRight((c.targetElement as any) || null) } catch {}
+          },
+        })
         items.push({
           label: t('ctx.table.deleteRow') || '删除行',
           icon: '🗑️',
-          tooltip: '删除当前单元格所在行',
+          tooltip: t('ctx.table.deleteRow.tip') || '删除当前单元格所在行',
           onClick: (c) => {
             try { wysiwygV2DeleteTableRow((c.targetElement as any) || null) } catch {}
           },
@@ -1298,7 +1339,7 @@ async function buildBuiltinContextMenuItems(ctx: ContextMenuContext): Promise<Co
         items.push({
           label: t('ctx.table.deleteColumn') || '删除列',
           icon: '🗑️',
-          tooltip: '删除当前单元格所在列',
+          tooltip: t('ctx.table.deleteColumn.tip') || '删除当前单元格所在列',
           onClick: (c) => {
             try { wysiwygV2DeleteTableColumn((c.targetElement as any) || null) } catch {}
           },

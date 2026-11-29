@@ -53,6 +53,15 @@ docs/Task/
 
 ### Archive (新增 2026-06-26)
 
+- ✅ [2026-11-29-wysiwyg-table-context-add-row-column.md](Archive/2026-11/2026-11-29-wysiwyg-table-context-add-row-column.md) — 所见模式表格右键菜单新增「添加行（上/下）」「添加列（左/右）」（完成 2026-11-29）
+  - **根因**：Milkdown 的 GFM 表格 schema 与 stock prosemirror-tables 不同 —— 表格内容为 `table_header_row table_row+`，且两种行类型共用 `tableRole: "row"`，导致 `tableNodeTypes(schema).row` 二义。**实测原生 `addRowBefore` 在表头行会清空表头单元格并丢失正文行**
+  - **实现**：新建 `src/wysiwyg/v2/tableOps.ts` 纯逻辑模块 —— **整表节点重建 + 单步 `tr.replaceWith`**（规避逐格 insert 的位置算术与 mapping 漂移）；表头按**结构**判定（table 首个子节点即表头行），不依赖类型名，天然规避二义
+  - **语义**：行插入恒产出 body 行（类型取自现存首条 body 行，绝不产生第二个表头行）；列插入按行分别取该行自己的单元格类型（表头行 → header 型，正文行 → body 型）；对齐继承「被点击列」（列插入）/「表头行对应列」（行插入）
+  - **守卫**：表外位置 / 零宽度表头 / 参差表的列插入一律拒绝；参差表的行插入按表头宽度执行；表头上方插行被拒 → 菜单项置灰并给出解释文案（判定与命令守卫**同源**，不依赖 DOM `<th>` 假设）
+  - **顺手修掉**：既有删除两项的硬编码中文 tooltip 迁 i18n（英文界面不再「半中半英」）
+  - **验证**：新增 27 例单测（`tableOps.test.ts` 22 + `contextMenuTableI18n.test.ts` 5）；全量 vitest **107 文件 / 1268 用例**全绿；typecheck + build 通过；端到端用真实 preset-gfm schema 复刻验证结构/`doc.check()`/选区落点；真实 `EditorView` + `tableEditing`/`columnResizing` 插件共存无异常
+  - **实施中修掉 2 个真实缺陷**：① `buildNewTable` 在 try/catch 外调用，抛错会逃逸出纯 API（契约违规）；② 参差表行插入时类型来源与对齐来源需分别回退
+  - **外审**：需求轮 R1 `NEEDS_CHANGES`（11 条）、计划轮 R2 `NEEDS_CHANGES`（P0-1 + 5×P1 + 3×P2）全部处置；**代码轮 coding-bridge 连续 3 次超时、codex fallback 未配置 → 改由本地探针交叉验证**（位置语义 / 插件共存 / 参差表 / 属性处理四组探针）
 - ✅ [2026-11-28-dynamic-fs-scope.md](Archive/2026-11/2026-11-28-dynamic-fs-scope.md) — 动态 fs scope（库根运行时授予 + 后端 any 命令约束；静态 `**` 暂保留）（完成 2026-11-28）
 - ✅ [2026-11-28-plugin-permission-declaration.md](Archive/2026-11/2026-11-28-plugin-permission-declaration.md) — 插件 permissions 声明归一化（隔离方案 C 的过渡步骤，非安全边界）（完成 2026-11-28）
 - ✅ [2026-11-28-tauri-any-path-guard.md](Archive/2026-11/2026-11-28-tauri-any-path-guard.md) — Tauri 任意路径命令参数校验（拒绝 NUL/控制字符/空路径；scope 收窄评估后不实施）（完成 2026-11-28）

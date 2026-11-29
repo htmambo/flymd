@@ -42,6 +42,7 @@ import { guardStrongBoundaryForCommonMark, stripStrongBoundaryGuard } from '../.
 import { remarkMathPlugin, katexOptionsCtx, mathInlineSchema, mathBlockSchema, mathInlineInputRule, mathBlockInputRule } from '@milkdown/plugin-math'
 import { liftListItem, sinkListItem } from 'prosemirror-schema-list'
 import { deleteColumn, deleteRow } from 'prosemirror-tables'
+import { buildTableInsertTransaction, isHeaderCellPos, type TableInsertKind } from './tableOps'
 // 注：保留 automd 插件以提供编辑功能，通过 CSS 隐藏其 UI 组件
 // 引入富文本所见视图的必要样式（避免工具条/布局错乱导致不可编辑/不可滚动）
 // 注：不直接导入 @milkdown/crepe/style.css，避免 Vite 对未导出的样式路径解析失败。
@@ -262,6 +263,79 @@ export function wysiwygV2DeleteTableRow(target: HTMLElement | null): boolean {
 
 export function wysiwygV2DeleteTableColumn(target: HTMLElement | null): boolean {
   return runWysiwygTableCommandByDom(target, deleteColumn as any)
+}
+
+// 所见模式：表格插入行/列。
+//
+// 与删除操作不同，这里不能沿用 runWysiwygTableCommandByDom —— 它会先把选区挪到
+// 单元格起始处（TextSelection.near），而插入列需要精确知道「被点击的是第几列」。
+// 因此这里只做位置解析，不移动选区，由 tableOps 自行完成选区落点。
+function runWysiwygTableInsertByDom(
+  target: HTMLElement | null,
+  kind: TableInsertKind,
+): boolean {
+  try {
+    const view = _getView()
+    if (!view) return false
+    const cell = target?.closest?.('td,th') as HTMLElement | null
+    if (!cell) return false
+
+    let pos = 0
+    try {
+      pos = view.posAtDOM(cell, 0)
+    } catch {
+      return false
+    }
+
+    const tr = buildTableInsertTransaction(view.state, pos, kind)
+    if (!tr) return false
+
+    view.dispatch(tr)
+    try { view.focus() } catch {}
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function wysiwygV2InsertTableRowAbove(target: HTMLElement | null): boolean {
+  return runWysiwygTableInsertByDom(target, 'rowAbove')
+}
+
+export function wysiwygV2InsertTableRowBelow(target: HTMLElement | null): boolean {
+  return runWysiwygTableInsertByDom(target, 'rowBelow')
+}
+
+export function wysiwygV2InsertTableColumnLeft(target: HTMLElement | null): boolean {
+  return runWysiwygTableInsertByDom(target, 'columnLeft')
+}
+
+export function wysiwygV2InsertTableColumnRight(target: HTMLElement | null): boolean {
+  return runWysiwygTableInsertByDom(target, 'columnRight')
+}
+
+/**
+ * 判断右键命中的单元格是否位于表头行。
+ *
+ * 与插入命令的守卫同源（都走 tableOps 的结构化判定），避免 UI 置灰态与命令
+ * 实际行为出现分歧（例如表头行的 DOM 渲染并非 <th> 时的错位）。
+ */
+export function wysiwygV2IsHeaderCell(target: HTMLElement | null): boolean {
+  try {
+    const view = _getView()
+    if (!view) return false
+    const cell = target?.closest?.('td,th') as HTMLElement | null
+    if (!cell) return false
+    let pos = 0
+    try {
+      pos = view.posAtDOM(cell, 0)
+    } catch {
+      return false
+    }
+    return isHeaderCellPos(view.state, pos)
+  } catch {
+    return false
+  }
 }
 
 function toLocalAbsFromSrc(src: string): string | null {

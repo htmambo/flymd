@@ -80,6 +80,27 @@ export function wysiwygV2DeleteTableColumn(target: HTMLElement | null): boolean 
   return _mod?.wysiwygV2DeleteTableColumn(target) ?? false
 }
 
+export function wysiwygV2InsertTableRowAbove(target: HTMLElement | null): boolean {
+  return _mod?.wysiwygV2InsertTableRowAbove(target) ?? false
+}
+
+export function wysiwygV2InsertTableRowBelow(target: HTMLElement | null): boolean {
+  return _mod?.wysiwygV2InsertTableRowBelow(target) ?? false
+}
+
+export function wysiwygV2InsertTableColumnLeft(target: HTMLElement | null): boolean {
+  return _mod?.wysiwygV2InsertTableColumnLeft(target) ?? false
+}
+
+export function wysiwygV2InsertTableColumnRight(target: HTMLElement | null): boolean {
+  return _mod?.wysiwygV2InsertTableColumnRight(target) ?? false
+}
+
+/** 右键命中的单元格是否位于表头行（菜单置灰判定，与命令守卫同源） */
+export function wysiwygV2IsHeaderCell(target: HTMLElement | null): boolean {
+  return _mod?.wysiwygV2IsHeaderCell(target) ?? false
+}
+
 export function isWysiwygV2Enabled(): boolean {
   return _mod?.isWysiwygV2Enabled() ?? false
 }
