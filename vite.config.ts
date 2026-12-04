@@ -26,7 +26,9 @@ export default defineConfig(({ mode }) => ({
     // 不排除的话，默认 glob 会把它的测试一并扫进来，用根依赖树加载必然失败
     // （Cannot find package 'openai' / 'dotenv'），拖垮根项目的测试门禁。
     // 它的测试由 web/server 自行运行。
-    exclude: [...configDefaults.exclude, 'web/server/**']
+    // OSserver 同理：独立工程、自带 node:test 测试（node --test），用 vitest 加载会报
+    // “No test suite found”。它的测试由 OSserver/npm test 自行运行。
+    exclude: [...configDefaults.exclude, 'web/server/**', 'OSserver/**']
   },
   resolve: {
     dedupe: ['katex', '@milkdown/prose'] // 去重，避免多个版本

@@ -135,7 +135,17 @@ ADMIN_EMAIL=alice@example.com ADMIN_PASSWORD=YOUR_ADMIN_PASSWORD npm run dev:ser
 |---|---|---|
 | GET | `/health` | `{ status: 'ok', service, timestamp }` |
 
-### Legacy mock(保留旧 27 端点)
+### Legacy mock(保留旧 27 端点，**默认关闭**)
+
+这 27 个端点默认**不注册**（`/asr/*` `/ai/*` `/xiaoshuo/*` `/pdf/*` 与旧静态资源返回 404）。
+其中包含无鉴权的 AI 代理、内置明文账号与硬编码 `Access-Control-Allow-Origin: *` 的 SSE 响应，
+只有确实需要兼容 mdeditor 旧引用时才显式开启：
+
+```bash
+ENABLE_LEGACY_MOCK=true npm run start
+```
+
+开启时服务端会打印 warn 日志；**不要**在公网暴露的实例上开启。
 
 | 路径 | 说明 |
 |---|---|
@@ -158,6 +168,7 @@ ADMIN_EMAIL=alice@example.com ADMIN_PASSWORD=YOUR_ADMIN_PASSWORD npm run dev:ser
 | `DATA_DIR` | `web/data` | SQLite 持久化目录 |
 | `WEB_DIST_PATH` | `web/web-client/dist` | 生产模式 serve 的静态目录 |
 | `CORS_ORIGIN` | `*` | CORS 允许来源；为 `*` 时自动关闭 `credentials` |
+| `ENABLE_LEGACY_MOCK` | `false` | 是否注册 legacy mock 的 27 个旧端点（`1/true/yes/on` 与 `0/false/no/off`，其它取值按默认处理） |
 | `JWT_SECRET` | 仅开发环境有默认值 | token 签名 + 旧口令哈希/旧 API Key 密文的兼容密钥；生产必填 |
 | `PASSWORD_PEPPER` | 回退到 `JWT_SECRET` | 口令哈希专用密钥(建议独立设置并保持稳定) |
 | `DATA_ENCRYPTION_KEY` | 回退到 `JWT_SECRET` | API Key 密文的 AES 派生密钥(建议独立设置) |
@@ -188,10 +199,11 @@ ADMIN_EMAIL=alice@example.com ADMIN_PASSWORD=YOUR_ADMIN_PASSWORD npm run dev:ser
 2. **口令哈希为 scrypt(随机盐 + 可调参数)** — 旧版 `SHA-256(pepper::password)` 哈希仍可验证；启动时若检测到旧格式且 `ADMIN_PASSWORD` 能验证通过，会自动原地升级。
 3. **登录/注册已限流** — 账号 + IP 双维度固定窗口（登录 5 次/分、注册 3 次/分）。多实例部署需换成 Redis 等共享限流。
 4. **`CORS_ORIGIN=*` 时自动关闭 `credentials`** — 生产应限定为前端域名。
-5. **设置项中的 apiKey 默认脱敏**(显示 `****xxxx` 末 4 位),`unmask=true` 时显示完整 — UI 调 `unmask=true` 时应警告用户。
+5. **legacy mock 端点默认关闭** — `/asr/*` `/ai/*` `/xiaoshuo/*` `/pdf/*` 含无鉴权 AI 代理与内置明文账号，默认不注册；仅在需要兼容 mdeditor 旧引用时设置 `ENABLE_LEGACY_MOCK=true`，且不要暴露到公网。
+6. **设置项中的 apiKey 默认脱敏**(显示 `****xxxx` 末 4 位),`unmask=true` 时显示完整 — UI 调 `unmask=true` 时应警告用户。
 
 ## 与 mdeditor 项目配合
 
-`mdeditor` 项目中 16 处 `https://flymd.llingfei.com` 引用,本服务通过保留旧 mock 端点(`/asr/*` `/ai/*` `/xiaoshuo/*` 等)继续支持,无需修改 mdeditor 源码。
+`mdeditor` 项目中 16 处 `https://flymd.llingfei.com` 引用,本服务通过保留旧 mock 端点(`/asr/*` `/ai/*` `/xiaoshuo/*` 等)继续支持,无需修改 mdeditor 源码 —— 但需要显式设置 `ENABLE_LEGACY_MOCK=true` 才会注册这些端点。
 
 如果想让前端真正用本地 mock,可在 mdeditor 端修改常量(`src/extensions/asrNote.ts:11` 等 16 处)或用 hosts 绑定 `flymd.llingfei.com → 127.0.0.1`。

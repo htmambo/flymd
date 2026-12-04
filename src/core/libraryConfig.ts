@@ -191,7 +191,8 @@ export async function writeLibraryConfig(patch: Partial<LibrarySharedConfig>): P
     // 自身写入后刷新外部变更检测基线（避免误报），并清理早期版本残留的 .tmp
     try { await refreshMtimeBaseline(path) } catch {}
     try { ensureConfigWatcher() } catch {}
-    try { await invoke('force_remove_path', { path: path + '.tmp' }) } catch {}
+    // root 必填：配置 .tmp 位于库根下，传入库根做纵深校验
+    try { await invoke('force_remove_path', { path: path + '.tmp', root }) } catch {}
   })
   _writeQueue = task.catch(() => {})
   try {

@@ -16,5 +16,11 @@
     }
   },
   "main": "main.js",
-  "minHostVersion": "0.6.7"
+  "minHostVersion": "0.6.7",
+  "integrity": {
+    "main.js": "8e45edeffa9eb99f034f7f80890a82ddd590a0c432602a1de17a72937c53f1ca",
+    "assets/d3.min.js": "f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539",
+    "assets/markmap-view.min.js": "86df5588ff2b83817ea92b9260bf12b6da9bc95e9393e9e715714fd170e26b63",
+    "assets/markmap-lib.min.js": "07c2dd97a98ea6e78075968a41a63eae236d64be150451249c3f95cdbed643f5"
+  }
 }

@@ -19,6 +19,7 @@ import {
   sanitizePluginId,
   sanitizePluginRelPath,
 } from './pluginPath'
+import { normalizeSha256Hex, sha256Hex } from '../core/sha256'
 
 // 插件运行时基础：类型 + 目录保证 + 仓库输入解析 + 版本比较 + HTTP 工具 + 更新检测
 // 尽量保持无副作用，方便 main.ts 以及其他扩展模块复用
@@ -38,6 +39,9 @@ export type PluginManifest = {
   minHostVersion?: string
   assets?: string[]
   permissions?: unknown
+  // 完整性声明：{ "<插件内相对路径>": "<sha256 十六进制>" }。
+  // 声明后安装时逐文件校验，不匹配即中止安装（fail-closed）。
+  integrity?: unknown
 }
 
 /**
@@ -69,11 +73,15 @@ export type InstalledPlugin = {
   description?: string
   manifestUrl?: string
   permissions?: PluginPermission[]
+  // 安装时实际落盘的主文件摘要（审计用；未校验时为空）
+  mainSha256?: string
 }
 
 export type InstallPluginOptions = {
   enabled?: boolean
   showInMenuBar?: boolean
+  // 安装来源（市场索引）钉死的主文件摘要；与实际下载内容不一致则拒绝安装
+  expectedSha256?: string
 }
 
 export type PluginUpdateState = {
@@ -188,25 +196,78 @@ export async function setPluginEnabledScoped(
   } catch {}
 }
 
-// 支持两种输入：
-// 1) 直接 HTTP(S) URL（自动补全 manifest.json）
+/** 是否为 HTTPS 绝对地址（插件下载只允许 HTTPS）。 */
+export function isHttpsUrl(url: unknown): boolean {
+  return /^https:\/\//i.test(String(url ?? '').trim())
+}
+
+/**
+ * 插件下载 URL 的统一守卫：明文 HTTP 一律拒绝。
+ *
+ * 插件代码安装后以应用权限运行（可读写本机文件、访问网络），明文 HTTP 下载
+ * 意味着局域网/运营商劫持即可替换 main.js，属于可直接利用的代码注入面。
+ * 抛错而非静默降级：安装失败必须是显式错误。
+ */
+export function assertHttpsPluginUrl(url: string, what: string): void {
+  if (!isHttpsUrl(url)) {
+    throw new Error(`扩展安装仅支持 HTTPS 地址（已拒绝明文 HTTP）: ${what}`)
+  }
+}
+
+/**
+ * 解析 manifest 的 integrity 声明：{ "<插件内相对路径>": "<sha256 十六进制>" }。
+ * - 路径与 main/assets 走同一套净化；
+ * - 摘要格式非法直接抛错：声明了却不可用，等于没有校验；
+ * - 条目数受 MAX_PLUGIN_ASSETS 约束，避免超大对象拖慢解析。
+ */
+export function parsePluginIntegrity(raw: unknown): Map<string, string> {
+  const out = new Map<string, string>()
+  if (raw == null) return out
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('manifest integrity 必须是 { 路径: sha256 } 对象')
+  }
+  const entries = Object.entries(raw as Record<string, unknown>)
+  if (entries.length > MAX_PLUGIN_ASSETS) {
+    throw new Error(`manifest integrity 条目过多（>${MAX_PLUGIN_ASSETS}）`)
+  }
+  for (const [rawPath, rawHash] of entries) {
+    let rel: string
+    try {
+      rel = sanitizePluginRelPath(rawPath, '')
+    } catch {
+      throw new Error(`manifest integrity 含非法路径: ${String(rawPath)}`)
+    }
+    if (!rel) throw new Error(`manifest integrity 含空路径: ${String(rawPath)}`)
+    const hex = normalizeSha256Hex(rawHash)
+    if (!hex) {
+      throw new Error(
+        `manifest integrity 摘要格式非法（需 64 位十六进制）: ${String(rawPath)}`,
+      )
+    }
+    out.set(rel, hex)
+  }
+  return out
+}
+
+// 支持两种输入（均只接受 HTTPS，明文 HTTP 视为无法识别）：
+// 1) 直接 HTTPS URL（自动补全 manifest.json）
 // 2) GitHub 简写：user/repo[@branch]
 export function parseRepoInput(inputRaw: string): {
-  type: 'github' | 'http'
+  type: 'github' | 'https'
   manifestUrl: string
   mainUrl?: string
 } | null {
   const input = (inputRaw || '').trim()
   if (!input) return null
 
-  // 直接 HTTP(S) URL
-  if (/^https?:\/\//i.test(input)) {
+  // 直接 HTTPS URL；http:// 落到下面的 null，由调用方给出明确的拒绝原因
+  if (isHttpsUrl(input)) {
     let u = input
     if (!/manifest\.json$/i.test(u)) {
       if (!u.endsWith('/')) u += '/'
       u += 'manifest.json'
     }
-    return { type: 'http', manifestUrl: u }
+    return { type: 'https', manifestUrl: u }
   }
 
   // GitHub 仓库简写：user/repo[@branch]
@@ -275,7 +336,7 @@ const HTTP_BINARY_TIMEOUT_MS = 30000
  * 插件安装体积上限（网络来源不可信：恶意 manifest 可以指向几百 MB 的 main/assets，
  * 下载会把内存打满、把插件目录写爆）。
  * - manifest 文本按 UTF-16 码元计，1M 字符足够任何真实 manifest；
- * - main 代码 8M 字符：正常插件远低于此；
+ * - main 代码 8M 字节（按二进制抓取，见 installPluginFromGitCore）：正常插件远低于此；
  * - 单个资源 8MB；条目数 500（防止 assets 数组刷屏式下载）。
  */
 export const MAX_PLUGIN_MANIFEST_CHARS = 1 * 1024 * 1024
@@ -405,7 +466,8 @@ export function resolvePluginManifestUrl(
   p: InstalledPlugin,
   market: InstallableItem[],
 ): string | null {
-  if (p.manifestUrl && /^https?:\/\//i.test(p.manifestUrl)) return p.manifestUrl
+  // 历史记录里可能存着 http:// 的 manifestUrl：更新检查同样拒绝明文来源
+  if (p.manifestUrl && isHttpsUrl(p.manifestUrl)) return p.manifestUrl
   if (!market.length) return null
   for (const it of market) {
     if (!it || it.id !== p.id) continue
@@ -474,10 +536,15 @@ export async function installPluginFromGitCore(
   },
 ): Promise<InstalledPlugin> {
   await ensurePluginsDir()
+  // 明文 HTTP 在解析前就给出明确拒绝原因（parseRepoInput 对 http:// 返回 null）
+  if (/^http:\/\//i.test(String(inputRaw || '').trim())) {
+    throw new Error('扩展安装仅支持 HTTPS 地址（已拒绝明文 HTTP）')
+  }
   const parsed = parseRepoInput(inputRaw)
   if (!parsed) {
-    throw new Error('无法识别的输入，请输入 URL 或 username/repo[@branch]')
+    throw new Error('无法识别的输入，请输入 HTTPS URL 或 username/repo[@branch]')
   }
+  assertHttpsPluginUrl(parsed.manifestUrl, 'manifest.json')
   const manifestText = await fetchTextSmart(parsed.manifestUrl)
   if (manifestText.length > MAX_PLUGIN_MANIFEST_CHARS) {
     throw new Error(`manifest.json 过大（>${MAX_PLUGIN_MANIFEST_CHARS} 字符）`)
@@ -510,6 +577,9 @@ export async function installPluginFromGitCore(
     throw new Error(`扩展资源条目过多（>${MAX_PLUGIN_ASSETS}）`)
   }
 
+  // 完整性声明同样在下载前解析：格式非法直接拒绝，不做"部分校验"。
+  const integrity = parsePluginIntegrity(manifest.integrity)
+
   async function ensurePluginPath(
     dirPath: string,
     relPath: string,
@@ -530,9 +600,38 @@ export async function installPluginFromGitCore(
 
   const mainRel = sanitizePluginRelPath(manifest.main, 'main.js')
   const mainUrl = parsed.manifestUrl.replace(/manifest\.json$/i, '') + mainRel
-  const mainCode = await fetchTextSmart(mainUrl)
-  if (mainCode.length > MAX_PLUGIN_MAIN_CHARS) {
-    throw new Error(`扩展主文件过大（>${MAX_PLUGIN_MAIN_CHARS} 字符）: ${mainRel}`)
+  assertHttpsPluginUrl(mainUrl, mainRel)
+  // 主文件按二进制抓取：摘要必须针对"落盘的原始字节"。文本抓取会剥掉 UTF-8 BOM
+  // （Fetch 规范的 TextDecoder 行为），导致摘要与 shasum 对不上，也使浏览器 fetch
+  // 与 tauri http 两条回退路径的字节不一致。
+  const mainBytes = await fetchBinarySmart(mainUrl)
+  if (mainBytes.byteLength > MAX_PLUGIN_MAIN_CHARS) {
+    throw new Error(`扩展主文件过大（>${MAX_PLUGIN_MAIN_CHARS} 字节）: ${mainRel}`)
+  }
+
+  // ===== 完整性校验（fail-closed）：全部在写盘之前完成 =====
+  // 摘要针对"下载内容的原始字节"计算，与 `shasum -a 256 <file>` 一致：
+  // 主文件与资源都按二进制抓取，因此 BOM、换行风格、编码都不会影响摘要。
+  // 期望值来源有二，冲突即拒绝（两个来源不该给出不同答案）：
+  //   1) 市场索引钉死的 expectedSha256（跨来源信任锚）
+  //   2) manifest 自身声明的 integrity（覆盖 main 与 assets）
+  const pinned = normalizeSha256Hex(opt?.expectedSha256)
+  if (opt?.expectedSha256 != null && !pinned) {
+    throw new Error('安装来源声明的 sha256 格式非法（需 64 位十六进制）')
+  }
+  const declaredMain = integrity.get(mainRel)
+  if (integrity.size > 0 && !declaredMain) {
+    throw new Error(`manifest integrity 未覆盖主文件: ${mainRel}`)
+  }
+  if (pinned && declaredMain && pinned !== declaredMain) {
+    throw new Error('主文件摘要冲突：manifest integrity 与安装来源声明的 sha256 不一致')
+  }
+  const expectedMain = pinned || declaredMain || null
+  const mainSha256 = sha256Hex(mainBytes)
+  if (expectedMain && mainSha256 !== expectedMain) {
+    throw new Error(
+      `扩展主文件 SHA-256 校验失败: ${mainRel}（期望 ${expectedMain}，实际 ${mainSha256}）`,
+    )
   }
 
   // 保存主文件与 manifest
@@ -546,11 +645,14 @@ export async function installPluginFromGitCore(
     JSON.stringify(manifest, null, 2),
     { baseDir: BaseDirectory.AppLocalData } as any,
   )
-  await writeTextFile(`${dir}/${mainRel}` as any, mainCode, {
+  // 按字节落盘，保证"校验过的字节"与"落盘的字节"完全一致
+  await writeFile(`${dir}/${mainRel}` as any, mainBytes, {
     baseDir: BaseDirectory.AppLocalData,
   } as any)
 
-  // 下载资源文件
+  // 下载资源文件。
+  // 下载失败沿用旧行为（告警后跳过）；但摘要不匹配必须中止整个安装：
+  // 已落盘的文件不会被登记进 Store，因此不会被激活，残留目录是惰性的。
   const assetBase = parsed.manifestUrl.replace(/manifest\.json$/i, '')
   for (const raw of assetList) {
     let rel: string
@@ -561,18 +663,35 @@ export async function installPluginFromGitCore(
       continue
     }
     if (!rel) continue
+    const assetUrl = assetBase + rel
+    assertHttpsPluginUrl(assetUrl, rel)
+    let data: Uint8Array
     try {
       await ensurePluginPath(dir, rel)
-      const data = await fetchBinarySmart(assetBase + rel)
-      if (data.byteLength > MAX_PLUGIN_ASSET_BYTES) {
-        console.warn(`[Extensions] 跳过超限资源: ${rel} (${data.byteLength} bytes)`)
-        continue
+      data = await fetchBinarySmart(assetUrl)
+    } catch (e) {
+      console.warn(`[Extensions] 资源下载失败: ${rel}`, e)
+      continue
+    }
+    if (data.byteLength > MAX_PLUGIN_ASSET_BYTES) {
+      console.warn(`[Extensions] 跳过超限资源: ${rel} (${data.byteLength} bytes)`)
+      continue
+    }
+    const expectedAsset = integrity.get(rel)
+    if (expectedAsset) {
+      const actual = sha256Hex(data)
+      if (actual !== expectedAsset) {
+        throw new Error(
+          `扩展资源 SHA-256 校验失败: ${rel}（期望 ${expectedAsset}，实际 ${actual}）`,
+        )
       }
+    }
+    try {
       await writeFile(`${dir}/${rel}` as any, data, {
         baseDir: BaseDirectory.AppLocalData,
       } as any)
     } catch (e) {
-      console.warn(`[Extensions] 资源下载失败: ${rel}`, e)
+      console.warn(`[Extensions] 资源写入失败: ${rel}`, e)
     }
   }
 
@@ -593,6 +712,7 @@ export async function installPluginFromGitCore(
     description: manifest.description,
     manifestUrl: parsed.manifestUrl,
     permissions: normalizePluginPermissions(manifest.permissions),
+    mainSha256,
   }
 
   const map = await loadInstalledPlugins(ctx.store)

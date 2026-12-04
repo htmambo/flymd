@@ -79,6 +79,8 @@ my-plugin/
 - `description`（可选）：插件功能描述
 - `main`（必需）：插件入口文件，默认为 `main.js`
 - `minHostVersion`（可选）：插件要求的 flyMD 最低版本号。如果用户的 flyMD 版本低于此版本，将拒绝安装并提示用户升级
+- `assets`（可选）：需要随插件一起下载的资源文件相对路径列表（如 `assets/icon.png`）
+- `integrity`（可选，强烈推荐）：插件各文件的 SHA-256 摘要表。安装时逐文件校验，任何一项不通过即中止安装。详见下文「完整性校验（integrity）」
 - `i18n`（可选，推荐）：多语言元数据，按语言代码组织，例如：
   - `i18n.en.name` / `i18n.en.description`：英文名称与描述
   - 当前宿主版本不会强制使用该字段，但未来版本会优先读取；提前填写有利于扩展市场在不同语言下展示更友好的文案
@@ -125,7 +127,7 @@ export function openSettings(context) {
 1. 点击菜单栏"扩展"按钮
 2. 在安装扩展输入框中输入：
    - GitHub 仓库：`username/repository` 或 `username/repository@branch`
-   - HTTP URL：`https://example.com/path/to/manifest.json`
+   - HTTPS URL：`https://example.com/path/to/manifest.json`（明文 `http://` 一律拒绝）
 3. 点击"安装"按钮
 
 ## 插件结构
@@ -176,6 +178,109 @@ my-plugin/
 此扩展需要 flyMD 0.3.5 或更高版本，当前版本为 0.3.4。
 请先升级 flyMD 再安装此扩展。
 ```
+
+#### 完整性校验（integrity）
+
+`integrity` 是一个可选但强烈推荐的字段，用来声明插件各文件的 SHA-256 摘要。安装时宿主会逐个下载文件并比对摘要，**任何一项不通过都会中止安装**（fail-closed，不会降级为"跳过校验继续安装"）。
+
+插件安装后以应用权限运行（可读写本机文件、访问网络），因此摘要校验是防止"下载内容被替换"的最后一道防线。
+
+```json
+{
+  "id": "my-plugin",
+  "name": "我的插件",
+  "version": "1.0.0",
+  "main": "main.js",
+  "assets": ["assets/icon.png"],
+  "integrity": {
+    "main.js": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae",
+    "assets/icon.png": "af79065f0f07a329816cabf70809e8b9e9a9084e6d65001633e6c915e2797bba"
+  }
+}
+```
+
+**摘要格式**
+
+- 值必须是 **64 位十六进制** SHA-256，大小写不敏感；允许带 `sha256:` 或 `sha256-` 前缀（如 `sha256-2eeb09…`）。
+- 其它形式一律视为非法：base64、长度不是 64、含非十六进制字符、非字符串。宿主不会"猜测解析"，非法格式直接拒绝安装。
+- 键是插件内的相对路径（`\` 会归一为 `/`），与 `main` / `assets` 走同一套路径净化：不允许 `..`、绝对路径、盘符与冒号、NUL 与控制字符、Windows 保留名。
+- 条目数上限 500（与 `assets` 一致）。
+
+**摘要口径（重要）**
+
+摘要针对**下载内容的原始字节**计算，与命令行结果完全一致：
+
+```bash
+shasum -a 256 main.js                 # macOS
+sha256sum main.js                    # Linux
+certutil -hashfile main.js SHA256    # Windows
+```
+
+主文件与资源文件都按二进制抓取，因此 UTF-8 BOM、换行风格（CRLF / LF）、文件编码都**不会**影响摘要。请对文件本身求摘要，不要对"读成文本再重新编码"的内容求摘要——后者会因 BOM 被剥掉而与宿主算出的摘要不一致。
+
+**覆盖范围**
+
+- 只要声明了 `integrity`，就**必须**包含 `main` 对应的条目，否则拒绝安装（避免"看起来有校验、实际主文件没校验"）。
+- `assets` 中的每个文件都可以声明；未声明的资源不做摘要校验。
+- 未声明 `integrity` 的插件仍可安装（向后兼容），但没有防篡改保护。
+- 从**本地文件夹**安装不做摘要校验（文件由用户自己提供，不经过网络）。
+
+**生成方式**
+
+```bash
+# 单个文件
+shasum -a 256 main.js assets/icon.png
+
+# 一次性生成整个 manifest 的 integrity（Node 18+，无第三方依赖）
+node -e '
+const fs = require("fs"), c = require("crypto");
+const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+const files = [m.main || "main.js", ...(m.assets || [])];
+m.integrity = Object.fromEntries(
+  files.map((f) => [f, c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")])
+);
+fs.writeFileSync("manifest.json", JSON.stringify(m, null, 2) + "\n");
+'
+```
+
+随 flyMD 仓库分发的插件可直接运行 `pnpm plugins:integrity`（幂等；加 `--check` 只校验不写入，有问题时退出码为 1）。
+
+> ⚠️ **改了任何插件文件都必须重新生成摘要。** 摘要与文件不一致时，用户安装会直接失败——这是预期行为，不是 bug。
+
+**校验失败行为**
+
+主文件在任何写盘之前完成校验；资源文件逐个"先校验、再写入"。失败一律抛错并中止安装：
+
+| 情况 | 报错文案 | 副作用 |
+|---|---|---|
+| 主文件摘要不匹配 | `扩展主文件 SHA-256 校验失败: main.js（期望 …，实际 …）` | 不写任何文件 |
+| 资源摘要不匹配 | `扩展资源 SHA-256 校验失败: assets/icon.png（期望 …，实际 …）` | 中止安装；已落盘的文件不会登记进已安装列表，因此不会被激活 |
+| 摘要格式非法 | `manifest integrity 摘要格式非法（需 64 位十六进制）: main.js` | 在下载主文件之前就拒绝 |
+| 路径非法 / 空路径 | `manifest integrity 含非法路径: …` / `manifest integrity 含空路径: …` | 在下载主文件之前就拒绝 |
+| 条目过多 | `manifest integrity 条目过多（>500）` | 在下载主文件之前就拒绝 |
+| 声明了 integrity 但未覆盖 main | `manifest integrity 未覆盖主文件: main.js` | 不写任何文件 |
+| 与市场索引钉死的摘要冲突 | `主文件摘要冲突：manifest integrity 与安装来源声明的 sha256 不一致` | 不写任何文件 |
+
+**与市场索引的关系**
+
+应用内市场的索引条目可以额外钉死主文件摘要：
+
+```json
+{
+  "id": "my-plugin",
+  "install": {
+    "type": "manifest",
+    "ref": "https://example.com/my-plugin/manifest.json",
+    "sha256": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae"
+  }
+}
+```
+
+`install.sha256` 钉死的是 `main` 指向的那个文件，作为跨来源的信任锚：即使 manifest 本身被替换，攻击者也无法让主文件通过校验。它与 manifest 的 `integrity` 同时存在时必须完全一致，否则按"摘要冲突"拒绝安装。
+
+**下载来源要求**
+
+安装来源必须是 **HTTPS**：明文 `http://` 的 manifest URL 与市场索引地址一律被拒绝（`扩展安装仅支持 HTTPS 地址（已拒绝明文 HTTP）`）。GitHub 简写 `username/repo[@branch]` 始终解析为 HTTPS。
 
 ## 插件API
 

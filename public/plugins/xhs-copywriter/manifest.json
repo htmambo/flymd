@@ -12,5 +12,8 @@
   },
   "main": "main.js",
   "homepage": "https://github.com/Vita0519/AI-Copywriting-All-Rounder",
-  "repository": "https://github.com/Vita0519/AI-Copywriting-All-Rounder"
+  "repository": "https://github.com/Vita0519/AI-Copywriting-All-Rounder",
+  "integrity": {
+    "main.js": "e9e3b145a3941acfa30b670922f9dfe2679043a58d792f9982093e7e2cd01497"
+  }
 }

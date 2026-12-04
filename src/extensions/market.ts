@@ -11,7 +11,8 @@ export type InstallableItem = {
   homepage?: string
   // 可选分类信息，用于扩展市场筛选（仅由索引提供，宿主不强制）
   category?: string
-  install: { type: 'github' | 'manifest'; ref: string }
+  // sha256：钉死该条目主文件（main）的 SHA-256，安装时校验，不匹配即拒绝
+  install: { type: 'github' | 'manifest'; ref: string; sha256?: string }
 }
 
 // 扩展市场统一排序规则：
@@ -60,12 +61,13 @@ export function createPluginMarket(deps: PluginMarketDeps) {
       const store = deps.getStore()
       if (store) {
         const u = await store.get('pluginMarket:url')
-        if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u
+        // 索引地址决定"装什么插件"，明文 HTTP 可被中间人替换 → 只认 HTTPS
+        if (typeof u === 'string' && /^https:\/\//i.test(u.trim())) return u.trim()
       }
     } catch {}
     try {
       const u = (import.meta as any)?.env?.FLYMD_PLUGIN_MARKET_URL
-      if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u
+      if (typeof u === 'string' && /^https:\/\//i.test(u.trim())) return u.trim()
     } catch {}
     // 默认索引（占位，仓库可替换为实际地址）
     return 'https://raw.githubusercontent.com/htmambo/flymd/main/index.json'
@@ -165,7 +167,9 @@ export function createPluginMarket(deps: PluginMarketDeps) {
             typeof x.id === 'string' &&
             x.install &&
             (x.install.type === 'github' || x.install.type === 'manifest') &&
-            typeof x.install.ref === 'string'
+            typeof x.install.ref === 'string' &&
+            // 明文 HTTP 的安装来源直接过滤：装了也一定会被安装核心拒绝
+            !/^http:\/\//i.test(String(x.install.ref).trim())
           )
         // 推荐优先，其次按名称首字母 A-Z 排序（不再依赖 rank）
         try {

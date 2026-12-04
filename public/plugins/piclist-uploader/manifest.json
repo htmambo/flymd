@@ -11,5 +11,8 @@
     }
   },
   "main": "main.js",
-  "homepage": "https://github.com/Kuingsmile/PicList"
+  "homepage": "https://github.com/Kuingsmile/PicList",
+  "integrity": {
+    "main.js": "30d4aefd060664cee3cf4db5a43912c20c8d334b866b9d957b5b62999acba2eb"
+  }
 }

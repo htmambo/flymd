@@ -864,8 +864,11 @@ async function getRecipesEngine(): Promise<RecipesEngine> {
   if (!_recipesEnginePromise) {
     _recipesEnginePromise = (async () => {
       const mod = await import('./core/recipes/engine')
+      const { getSecret } = await import('./core/secureStore')
       _recipesEngine = mod.initRecipesEngine({
         getStore: () => store,
+        // AI 助手 apiKey 已迁到系统钥匙串，recipes 取配置时从这里 hydrate。
+        getSecret: (key: string) => getSecret(key),
       })
       return _recipesEngine
     })()
@@ -4160,6 +4163,11 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
       pluginNotice('暂不支持打开文件夹，请选择具体文档', 'err', 2600)
       return
     }
+    // 无库启动期白名单：用户通过对话框显式选择的文件，登记到后端 any 路径命令白名单。
+    // 必须在读取（read_text_file_any 兜底）之前登记，否则无库时读取会被新校验拒绝。
+    try {
+      if (typeof invoke === 'function') await invoke('grant_open_path', { path: selectedPath })
+    } catch {}
     // 同一文件且当前存在未保存内容时，避免误覆盖编辑态
     const currentPathNormalized = currentFilePath ? normalizePath(currentFilePath) : ''
     const reopeningSameFile = !!currentPathNormalized && currentPathNormalized === selectedPath
@@ -9437,7 +9445,15 @@ function bindEvents() {
             }
           } catch (e) { console.warn('Office 待打开补发失败:', e) }
           await nextIdle()
-          await timedStep('核心扩展启动后检查', () => coreExtensionsMod.ensureCoreExtensionsAfterStartup(store, APP_VERSION, (p) => pluginRuntime!.activatePlugin(p)))
+          await timedStep('核心扩展启动后检查', () => coreExtensionsMod.ensureCoreExtensionsAfterStartup(
+            store,
+            APP_VERSION,
+            (p) => pluginRuntime!.activatePlugin(p),
+            async () => confirmNative(
+              '是否安装 AI 助手扩展？它会从 GitHub 下载并启用，用于提供 AI 写作能力。选择“取消”将不再询问。',
+              '安装 AI 助手',
+            ),
+          ))
           // 启动后后台检查一次扩展更新（仅提示，不自动更新）
           //
           // perf 批次 I：这一步**必须脱离启动关键路径**。真机实测该检查会拉取

@@ -33,7 +33,7 @@ export interface ExtensionsPanelHost {
   getOfficePreviewConfig(): Promise<{ enabled: boolean }>
   setOfficePreviewEnabled(enabled: boolean): Promise<void>
   openInBrowser(url: string): void | Promise<void>
-  installPluginFromGit(ref: string, opt?: { enabled?: boolean; showInMenuBar?: boolean }): Promise<InstalledPlugin>
+  installPluginFromGit(ref: string, opt?: { enabled?: boolean; showInMenuBar?: boolean; expectedSha256?: string }): Promise<InstalledPlugin>
   installPluginFromLocal(path: string, opt?: { enabled?: boolean; showInMenuBar?: boolean }): Promise<InstalledPlugin>
   activatePlugin(p: InstalledPlugin): Promise<void>
   deactivatePlugin(id: string): Promise<void>
@@ -1114,7 +1114,11 @@ export async function refreshExtensionsUI(): Promise<void> {
             try {
               if (!(await confirmInstall(it.install.ref, it.name))) return
               btnInstall.textContent = t('ext.install.btn') + '...'; (btnInstall as HTMLButtonElement).disabled = true
-              const rec = await host!.installPluginFromGit(it.install.ref)
+              const pinned = typeof it.install.sha256 === 'string' ? it.install.sha256 : undefined
+              const rec = await host!.installPluginFromGit(
+                it.install.ref,
+                pinned ? { expectedSha256: pinned } : undefined,
+              )
               await host!.activatePlugin(rec)
               try {
                 await refreshInstalledExtensionsUI()

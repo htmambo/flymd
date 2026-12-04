@@ -10,5 +10,8 @@
       "description": "Shows a floating toolbar when text is selected, with customizable heading shortcuts (default Ctrl+1~6)."
     }
   },
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "885b04bbba8e2fa38ec31d691a1d16507a2d17df528b7423f49d0bc66e081c25"
+  }
 }

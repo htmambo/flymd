@@ -58,6 +58,8 @@ export interface AiDeps {
   fetchImpl?: (url: string, init: any) => Promise<any>
   /** 当前时间（令牌窗口用），测试注入用 */
   now?: () => number
+  /** 读系统钥匙串凭据（生产注入 secureStore.getSecret；测试不注入则直接用配置里的明文） */
+  getSecret?: (key: string) => Promise<string | null>
 }
 
 /** 解析生效的 AI 配置 */
@@ -72,7 +74,17 @@ export async function resolveAiSettings(
     if (store) {
       const all = (await store.get('plugin:ai-assistant')) as any
       const raw = all && typeof all === 'object' ? all['ai.config'] : null
-      if (raw && typeof raw === 'object') assistantCfg = raw
+      if (raw && typeof raw === 'object') {
+        // 凭据走系统钥匙串：ai.config 里只存空串，实际 apiKey 从钥匙串 hydrate。
+        // getSecret 由生产注入；测试不注入时直接用配置里的明文（向后兼容）。
+        const plain = typeof raw.apiKey === 'string' ? raw.apiKey : ''
+        let apiKey = plain
+        if (deps.getSecret) {
+          const stored = await deps.getSecret('flymd:plugin:ai-assistant:ai.config:apiKey')
+          if (typeof stored === 'string' && stored.length > 0) apiKey = stored
+        }
+        assistantCfg = { ...raw, apiKey }
+      }
     }
   } catch {
     assistantCfg = null

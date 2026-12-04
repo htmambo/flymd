@@ -11,6 +11,24 @@ import { ask } from '@tauri-apps/plugin-dialog'
 import { t } from '../i18n'
 import { showConflictDialog, showLocalDeleteDialog, showRemoteDeleteDialog, showUploadMissingRemoteDialog } from '../dialog'
 import { getSharedStore } from '../utils/sharedStore'
+import { credentialKey, readCredential, writeCredential } from '../core/secureStore'
+
+// WebDAV 密码 / 加密密钥不再明文落盘，实际值存系统钥匙串。
+// 用 baseUrl + username 作为凭据标识（同一远端账号共用一套凭据）。
+function webdavCredentialId(baseUrl: string, username: string): string {
+  return String(baseUrl || '') + '|' + String(username || '')
+}
+
+// 写入前把密码 / 加密密钥移到钥匙串：非空才写（避免局部更新覆盖已存凭据），
+// 随后把配置里的明文字段清空，确保 store 中不再落盘明文。
+async function stripWebdavSecrets(merged: any): Promise<void> {
+  const credId = webdavCredentialId(merged?.baseUrl, merged?.username)
+  for (const field of ['password', 'encryptKey'] as const) {
+    const v = typeof merged?.[field] === 'string' ? merged[field] : ''
+    if (v) await writeCredential(credentialKey('webdav', field, credId), v)
+    merged[field] = ''
+  }
+}
 
 // 当前同步通知ID（用于更新同一条通知）
 let _currentSyncNotificationId: string | null = null
@@ -1035,7 +1053,7 @@ function isLegacySyncConfigShape(raw: any): boolean {
 }
 
 // 从存储的原始对象构造完整配置（带默认值），保持向后兼容
-function buildWebdavConfigFromRaw(raw: any, defaultRootPathForEmptyConfig: string): WebdavSyncConfig {
+async function buildWebdavConfigFromRaw(raw: any, defaultRootPathForEmptyConfig: string): Promise<WebdavSyncConfig> {
   const rawRoot = typeof raw?.rootPath === 'string' ? raw.rootPath : ''
   const rootPath = normalizeRootPathInput(rawRoot) || (looksLikeUserConfiguredSync(raw) ? LEGACY_DEFAULT_ROOT_PATH : defaultRootPathForEmptyConfig)
   const cfg: WebdavSyncConfig = {
@@ -1060,6 +1078,12 @@ function buildWebdavConfigFromRaw(raw: any, defaultRootPathForEmptyConfig: strin
     encryptEnabled: raw?.encryptEnabled === true,
     encryptKey: typeof raw?.encryptKey === 'string' ? raw.encryptKey : '',
     encryptSalt: typeof raw?.encryptSalt === 'string' ? raw.encryptSalt : '',
+  }
+  // 凭据走系统钥匙串：钥匙串有值则用之，否则回退旧明文并自动迁移。
+  const credId = webdavCredentialId(cfg.baseUrl, cfg.username)
+  cfg.password = await readCredential(credentialKey('webdav', 'password', credId), cfg.password)
+  if (cfg.encryptKey) {
+    cfg.encryptKey = await readCredential(credentialKey('webdav', 'encryptKey', credId), cfg.encryptKey)
   }
   return cfg
 }
@@ -1110,7 +1134,7 @@ export async function getWebdavSyncConfig(): Promise<WebdavSyncConfig> {
   const defaultRoot = await (async () => {
     try { return await getDefaultWebdavRootPathForActiveLibrary() } catch { return LEGACY_DEFAULT_ROOT_PATH }
   })()
-  return buildWebdavConfigFromRaw(rawCfg, defaultRoot)
+  return await buildWebdavConfigFromRaw(rawCfg, defaultRoot)
 }
 
 // 读取指定库的 WebDAV 配置（不依赖“当前激活库”）
@@ -1129,17 +1153,17 @@ export async function getWebdavSyncConfigForLibrary(input: { id: string; name?: 
   // 旧形态：整份 sync 就是一份配置，视为“全局配置”
   if (!storeValue.profiles || typeof storeValue.profiles !== 'object' || Array.isArray(storeValue.profiles)) {
     if (isLegacySyncConfigShape(storeValue)) {
-      return buildWebdavConfigFromRaw(storeValue, defaultRoot)
+      return await buildWebdavConfigFromRaw(storeValue, defaultRoot)
     }
     if (isLegacySyncConfigShape(raw)) {
-      return buildWebdavConfigFromRaw(raw, defaultRoot)
+      return await buildWebdavConfigFromRaw(raw, defaultRoot)
     }
-    return buildWebdavConfigFromRaw({}, defaultRoot)
+    return await buildWebdavConfigFromRaw({}, defaultRoot)
   }
 
   const profiles = storeValue.profiles as Record<string, any>
   const rawCfg = libId ? (profiles[libId] || {}) : {}
-  return buildWebdavConfigFromRaw(rawCfg, defaultRoot)
+  return await buildWebdavConfigFromRaw(rawCfg, defaultRoot)
 }
 
 // 判断当前库是否已经显式配置过 WebDAV（用于 UI 提示）
@@ -1229,6 +1253,8 @@ export async function setWebdavSyncConfig(next: Partial<WebdavSyncConfig>): Prom
   if (Array.isArray(merged.allowedHttpHosts)) {
     merged.allowedHttpHosts = merged.allowedHttpHosts.map((v: any) => typeof v === 'string' ? v.trim() : '').filter((v: string) => !!v)
   }
+  // 凭据移到系统钥匙串（必须在上面的盐生成之后，盐依赖明文 encryptKey）
+  await stripWebdavSecrets(merged)
   if (libId) {
     profiles[libId] = merged
     storeValue.version = 1
@@ -1288,6 +1314,8 @@ export async function setWebdavSyncConfigForLibrary(libIdInput: string, next: Pa
     merged.allowedHttpHosts = merged.allowedHttpHosts.map((v: any) => typeof v === 'string' ? v.trim() : '').filter((v: string) => !!v)
   }
 
+  // 凭据移到系统钥匙串（必须在上面的盐生成之后，盐依赖明文 encryptKey）
+  await stripWebdavSecrets(merged)
   profiles[libId] = merged
   storeValue.version = 1
   storeValue.profiles = profiles

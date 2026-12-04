@@ -11,6 +11,9 @@
     }
   },
   "homepage": "https://github.com/htmambo/flymd",
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "16bca7e5009d2da078d206e70c4751239b821669a12129e9517b98e432a79df9"
+  }
 }
 

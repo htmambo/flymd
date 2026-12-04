@@ -16,5 +16,11 @@
     "Flymdnew.png",
     "Powered-by-dark.png",
     "Powered-by-light.png"
-  ]
+  ],
+  "integrity": {
+    "main.js": "dcda232f419cfaa2d31982b9555a9b96f65cdb724f3ccfcfcad992bad93d772c",
+    "Flymdnew.png": "af79065f0f07a329816cabf70809e8b9e9a9084e6d65001633e6c915e2797bba",
+    "Powered-by-dark.png": "08c6733d075772c687ab0e7d377c860aa261e9137901f8ec04304e747d2bed28",
+    "Powered-by-light.png": "7617cc03f2a2ead9e4f9c48fad88cdb381cf5e8adc23d2a12acccc8fba51df53"
+  }
 }

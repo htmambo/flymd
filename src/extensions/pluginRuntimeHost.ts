@@ -250,7 +250,7 @@ export function initPluginRuntime(
 
   async function installPluginFromGit(
     inputRaw: string,
-    opt?: { enabled?: boolean; showInMenuBar?: boolean },
+    opt?: { enabled?: boolean; showInMenuBar?: boolean; expectedSha256?: string },
   ): Promise<InstalledPlugin> {
     const { installPluginFromGitCore } = await import('./runtime')
     const store = deps.getStore()

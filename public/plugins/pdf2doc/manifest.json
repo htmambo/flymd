@@ -11,5 +11,8 @@
     }
   },
   "main": "main.js",
-  "minHostVersion": "1.2.0"
+  "minHostVersion": "1.2.0",
+  "integrity": {
+    "main.js": "76a002df6c9a558129d374498162d8b3e5553a8c23ad9cb48da141579b481341"
+  }
 }

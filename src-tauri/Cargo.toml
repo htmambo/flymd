@@ -44,6 +44,17 @@ walkdir = "2"
 # 两者本 crate 已有，因此这里不引入任何新的外部依赖。
 flymd-mcp = { path = "../mcp-server" }
 
+# 系统钥匙串：敏感凭据（S3 AK/SK、WebDAV 密码、图床 token、AI key）不再明文落盘。
+# 按平台启用原生后端：macOS Keychain / Windows Credential Manager / Linux Secret Service。
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 

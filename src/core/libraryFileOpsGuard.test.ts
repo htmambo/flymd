@@ -73,13 +73,13 @@ describe('deleteFileSafe 越权防护', () => {
     })
   })
 
-  it('未提供 root 时不做越权拦截（保持旧行为，供库外场景使用）', async () => {
+  it('未提供 root 时用目标父目录作为 backend root（root 必填后不再传 null）', async () => {
     await deleteFileSafe('/tmp/scratch.md', false)
-    expect(invokeMock).toHaveBeenCalledWith('move_to_trash', { path: '/tmp/scratch.md', root: null })
+    expect(invokeMock).toHaveBeenCalledWith('move_to_trash', { path: '/tmp/scratch.md', root: '/tmp' })
   })
 
-  it('root 为 null/空 时同样不拦截', async () => {
+  it('root 为 null/空 时同样回落到目标父目录', async () => {
     await deleteFileSafe('/tmp/scratch.md', false, { root: null })
-    expect(invokeMock).toHaveBeenCalledWith('move_to_trash', { path: '/tmp/scratch.md', root: null })
+    expect(invokeMock).toHaveBeenCalledWith('move_to_trash', { path: '/tmp/scratch.md', root: '/tmp' })
   })
 })

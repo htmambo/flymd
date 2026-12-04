@@ -13,5 +13,8 @@
   "main": "main.js",
   "minHostVersion": "0.3.0",
   "homepage": "https://github.com/your-name/flymd-backlinks",
-  "repository": "https://github.com/your-name/flymd-backlinks"
+  "repository": "https://github.com/your-name/flymd-backlinks",
+  "integrity": {
+    "main.js": "f8ea9ce5e5cfb1edd05236cceebcf78f1b8d92d55e007010c53783c1fd15dc93"
+  }
 }

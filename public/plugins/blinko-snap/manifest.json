@@ -10,5 +10,8 @@
       "description": "Deep Blinko integration for sending articles, selecting notes to pull, syncing them locally, and generating a login portal document."
     }
   },
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "d4831cd595c3f9ec411a8fb2dd5f8dc49112cbae6c39292002c51a5405e6b8f2"
+  }
 }

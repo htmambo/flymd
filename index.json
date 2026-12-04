@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-03-15T00:00:00Z",
+  "updatedAt": "2026-12-04T00:00:00Z",
   "ttlSeconds": 3600,
   "items": [
     {
@@ -38,7 +38,8 @@
       "rank": 1,
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/ai-assistant/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "dcda232f419cfaa2d31982b9555a9b96f65cdb724f3ccfcfcad992bad93d772c"
       }
     },
     {
@@ -50,7 +51,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/batch-pdf/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "0c1c5133e3d2081d74fb999cdd84f593e3ad0d9bdc359780f30e73e9669cc71a"
       }
     },
     {
@@ -63,7 +65,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/pdf2doc/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "76a002df6c9a558129d374498162d8b3e5553a8c23ad9cb48da141579b481341"
       }
     },
     {
@@ -75,7 +78,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/mineru/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "6e3f4277b4d4523fc9f24c0614ba3a8fb9b89addf1299677040bcea88593764d"
       }
     },
     {
@@ -87,7 +91,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/blinko-snap/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "d4831cd595c3f9ec411a8fb2dd5f8dc49112cbae6c39292002c51a5405e6b8f2"
       }
     },
     {
@@ -125,7 +130,8 @@
       "category": "编辑增强",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/markdown-table/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "662a8266849a86521e6b9d251d7e1c35aedd93805d205f58e27b951e98b296b4"
       }
     },
     {
@@ -138,7 +144,8 @@
       "category": "编辑增强",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/editor-enhancer/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "fec00790cdb41754c2ac532bd9682d4b302d93d32a188121cb6e1f51c7c3130e"
       }
     },
     {
@@ -150,7 +157,8 @@
       "category": "协同/版本",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/local-collab-os/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "f246da658897d1e4d99ca77b311f6bc9205b486e4e990fc9fce8a166b2fcadcb"
       }
     },
     {
@@ -164,7 +172,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/xxtui-todo-push/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "d54cbfb825e1f506de6fd8622fb266d55705ac01f58dc0cdf570fc71d74c87af"
       }
     },
     {
@@ -200,7 +209,8 @@
       "category": "图床上传",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/piclist-uploader/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "30d4aefd060664cee3cf4db5a43912c20c8d334b866b9d957b5b62999acba2eb"
       }
     },
     {
@@ -212,7 +222,8 @@
       "category": "图床上传",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/s3-gallery/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "aa42d0c1530a94139b52a34e4c5b4fad36b5fb76a3dff93baf81264fc31348a3"
       }
     },
     {
@@ -237,7 +248,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/typecho-manager/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "4d8716be5aa1f556352315938e9fba661e97ee0e1c1a28f2d647b652b412c491"
       }
     },
     {
@@ -261,7 +273,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/office-importer/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "0ce2031277a401f54dedfb39c237848a68efbaba08941def1ecde17f1f1e92bb"
       }
     },
     {
@@ -273,7 +286,8 @@
       "category": "协同/版本",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/git-history/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "8507e76034c1cfb225d6f17ebd30eb4c2bcf02097dc0eebc05c237d4d7a5debe"
       }
     },
     {
@@ -286,7 +300,8 @@
       "category": "知识管理",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/backlinks-plugin/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "f8ea9ce5e5cfb1edd05236cceebcf78f1b8d92d55e007010c53783c1fd15dc93"
       }
     },
     {
@@ -299,7 +314,8 @@
       "category": "知识管理",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/graph-view/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "fedcb0251974d29868769b50127748eb24bcf210a3aac3306c0bdf17e4327698"
       }
     },
     {
@@ -312,7 +328,8 @@
       "category": "知识管理",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/doc-mindmap/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "8e45edeffa9eb99f034f7f80890a82ddd590a0c432602a1de17a72937c53f1ca"
       }
     },
     {
@@ -324,7 +341,8 @@
       "category": "知识管理",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/whiteboard/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "9c9af9c28e3b4910d9836a663d326dcca66e05ce83fedcd258b07b5d1ef46744"
       }
     },
     {
@@ -336,7 +354,8 @@
       "category": "编辑增强",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/floating-toolbar/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "885b04bbba8e2fa38ec31d691a1d16507a2d17df528b7423f49d0bc66e081c25"
       }
     },
     {
@@ -348,7 +367,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/autoyaml/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "6b60163af268d2390c9248f352c576d51732a9c4a548e07f406405dca83420d0"
       }
     },
     {
@@ -360,7 +380,8 @@
       "category": "知识管理",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/property-view/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "16bca7e5009d2da078d206e70c4751239b821669a12129e9517b98e432a79df9"
       }
     },
     {
@@ -372,7 +393,8 @@
       "category": "文档工具",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/note-templates/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "08ff556b9cf3b4c878ffb4285c8e770b2229d122084604d374819b0c44e1914a"
       }
     },
     {
@@ -385,7 +407,8 @@
       "category": "AI",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/ai-novel/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae"
       }
     },
     {
@@ -398,7 +421,8 @@
       "category": "AI",
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/flymd-RAG/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "97ab2178754ea199210b16903fa0ed7f162c7a5ac20218d9e9875a34e2cf3548"
       }
     },
     {

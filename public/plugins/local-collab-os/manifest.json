@@ -10,5 +10,8 @@
       "description": "Simple multi-user collaboration plugin that connects to a collaboration server."
     }
   },
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "f246da658897d1e4d99ca77b311f6bc9205b486e4e990fc9fce8a166b2fcadcb"
+  }
 }

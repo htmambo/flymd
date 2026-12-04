@@ -10,5 +10,8 @@
       "description": "Fetch posts from Typecho via XML-RPC and save them as local Markdown, with filtering by date/category and selective download."
     }
   },
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "4d8716be5aa1f556352315938e9fba661e97ee0e1c1a28f2d647b652b412c491"
+  }
 }

@@ -1,0 +1,14 @@
+{
+  "name": "flymd-collab-os-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "flyMD 开源协同服务器（WebSocket）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

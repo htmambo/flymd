@@ -13,5 +13,8 @@
   "main": "main.js",
   "minHostVersion": "0.3.0",
   "homepage": "https://github.com/your-name/flymd-graph-view",
-  "repository": "https://github.com/your-name/flymd-graph-view"
+  "repository": "https://github.com/your-name/flymd-graph-view",
+  "integrity": {
+    "main.js": "fedcb0251974d29868769b50127748eb24bcf210a3aac3306c0bdf17e4327698"
+  }
 }

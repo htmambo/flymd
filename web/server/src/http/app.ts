@@ -136,7 +136,14 @@ export async function createApp(): Promise<FastifyInstance> {
   await app.register(registerAuthRoutes);
   await app.register(registerAdminRoutes);
   await app.register(registerSettingsUserRoutes);
-  await app.register(registerLegacyMockRoutes);
+  // legacy mock 端点默认不注册：含无鉴权 AI 代理与内置明文账号。
+  // 需要兼容 mdeditor 旧引用时显式设置 ENABLE_LEGACY_MOCK=true。
+  if (env.enableLegacyMock) {
+    app.log.warn("legacy mock 端点已启用(ENABLE_LEGACY_MOCK=true)，请勿暴露到公网");
+    await app.register(registerLegacyMockRoutes);
+  } else {
+    app.log.info("legacy mock 端点未启用(/asr/* /ai/* /xiaoshuo/* /pdf/* 返回 404)");
+  }
   await app.register(registerAiAdminRoutes);
   await app.register(registerNotifyAdminRoutes);
   await app.register(registerRagRoutes);

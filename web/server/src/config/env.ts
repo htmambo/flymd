@@ -33,6 +33,16 @@ function strEnv(name: string, fallback: string): string {
   return raw && raw.length > 0 ? raw : fallback;
 }
 
+/** 布尔环境变量：只认 1/true/yes/on 与 0/false/no/off，其余取值按 fallback 处理。 */
+function boolEnv(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (!raw || raw.length === 0) return fallback;
+  const v = raw.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(v)) return true;
+  if (["0", "false", "no", "off"].includes(v)) return false;
+  return fallback;
+}
+
 // 未设置时按 production 处理（fail closed）。vitest 会自动设置 test。
 const nodeEnv = strEnv("NODE_ENV", "production");
 // 只有明确的开发/测试环境才允许弱默认值；staging 等其它取值一律按生产处理。
@@ -73,6 +83,12 @@ export const env = {
   webViteConfigPath: strEnv("WEB_VITE_CONFIG_PATH", path.join(ROOT_DIR, "web-client", "vite.config.mts")),
   /** CORS 允许来源(* 表示全开；此时 app.ts 会关闭 credentials) */
   corsOrigin: strEnv("CORS_ORIGIN", "*"),
+  /**
+   * 是否注册 legacy mock 端点(/asr/* /ai/* /xiaoshuo/* /pdf/* 等 27 个)。
+   * 默认关闭：其中包含无鉴权的 AI 代理、内置明文账号与硬编码 `*` 的 SSE CORS，
+   * 仅在确实需要兼容 mdeditor 旧引用时显式开启（ENABLE_LEGACY_MOCK=true）。
+   */
+  enableLegacyMock: boolEnv("ENABLE_LEGACY_MOCK", false),
   /** 旧口令哈希 / 静态资源 token 签名密钥 */
   jwtSecret,
   /**

@@ -12,6 +12,12 @@ import { exists, mkdir, readDir, remove, stat, writeTextFile } from '@tauri-apps
 import { ensureDir, isInside } from './fsSafe'
 import { assertSafeEntryName } from './pathSafety'
 
+/** 取绝对路径的父目录（兼容 / 与 \ 分隔符），作为无库场景删除操作的 backend root。 */
+function dirOf(p: string): string {
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+  return i > 0 ? p.slice(0, i) : p
+}
+
 /**
  * 安全删除文件/目录。
  * 优先尝试移至回收站(macOS/Windows);若为目录或回收站失败,递归删除子项后用 force_remove_path 兜底;3 次重试。
@@ -32,17 +38,21 @@ import { assertSafeEntryName } from './pathSafety'
  * @param opts.root 库根;提供时启用越权防护
  */
 export async function deleteFileSafe(p: string, permanent = false, opts?: { root?: string | null }): Promise<void> {
-  const root = opts?.root
-  if (root) {
+  const providedRoot = opts?.root
+  if (providedRoot) {
     if (!p) throw new Error('删除路径为空')
-    if (!isInside(root, p)) {
+    if (!isInside(providedRoot, p)) {
       throw new Error(`拒绝删除库外路径: ${p}`)
     }
   }
+  // 后端 move_to_trash / force_remove_path 的 root 已改为必填。
+  // 无库/临时库场景（未传 root）用目标文件的父目录作为 root，保持“只允许删该目录下
+  // 具体条目、不允许删目录本身”的约束；有库时仍用库根，越权拦截见上面的 isInside。
+  const root = providedRoot || dirOf(p)
   // 第一步:尝试移至回收站(如果不是永久删除)
   if (!permanent && typeof invoke === 'function') {
     try {
-      await invoke('move_to_trash', { path: p, root: root ?? null })
+      await invoke('move_to_trash', { path: p, root })
       // 验证删除是否成功
       const stillExists = await exists(p)
       if (!stillExists) return
@@ -72,7 +82,7 @@ export async function deleteFileSafe(p: string, permanent = false, opts?: { root
         }
         await remove(p)
       } else if (typeof invoke === 'function') {
-        await invoke('force_remove_path', { path: p, root: root ?? null })
+        await invoke('force_remove_path', { path: p, root })
       }
 
       const finalCheck = await exists(p)

@@ -19,6 +19,9 @@ pub struct AppState {
   // 当前库根（动态 fs scope 的可信来源）。frontend 在库激活/切换时通过
   // grant_fs_scope 命令写入；后端 any 路径命令据此拒绝越界访问。
   pub library_root: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+  // 无库启动期显式授权的路径白名单：由 OS「打开方式」事件与前端文件对话框选择登记。
+  // 无库时 any 路径命令仅放行这些路径（及应用内部路径），不再无条件放行一切。
+  pub open_paths: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
   // T8 共享 reqwest client：默认配置（无 timeout/redirect/代理/TLS 等特殊项）。
   // 逐点审计结论（FR-4）：原 4 个 Client::builder() 调用点均只配置了 timeout/User-Agent，
   // 可 per-request 复原，已改用 state.http + RequestBuilder::timeout/.header：
@@ -487,6 +490,14 @@ fn dispatch_open_file_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, path: 
   }
   let path_str = path.to_string_lossy().to_string();
   write_startup_log(&format!("[open] {}", path_str));
+  // 无库启动期白名单：OS「打开方式」传入的路径是用户显式授权，登记后 any 路径命令才放行。
+  if let Some(state) = app.try_state::<AppState>() {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+      if let Ok(mut paths) = state.open_paths.lock() {
+        if !paths.contains(&canon) { paths.push(canon); }
+      }
+    }
+  }
   // 先写入共享状态：即便当前窗口尚未创建，前端仍可在启动后通过 get_pending_open_path 主动拉取
   if let Some(state) = app.try_state::<PendingOpenPath>() {
     if let Ok(mut slot) = state.0.lock() {
@@ -2872,6 +2883,10 @@ fn main() {
   let builder = builder
     .invoke_handler(tauri::generate_handler![
         grant_fs_scope,
+        grant_open_path,
+        secret_get,
+        secret_set,
+        secret_delete,
         upload_to_s3,
         presign_put,
         flymd_record_uploaded_image,
@@ -2945,6 +2960,7 @@ fn main() {
       app.manage(AppState {
         window_shown: std::sync::atomic::AtomicBool::new(false),
         library_root: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        open_paths: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         http: reqwest::Client::builder().build()?,
         http_xmlrpc: reqwest::Client::builder()
           .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -4020,21 +4036,90 @@ fn is_internal_app_path(path: &std::path::Path, app: &tauri::AppHandle) -> bool 
   roots.into_iter().any(|r| std::fs::canonicalize(&r).map(|c| canon.starts_with(c)).unwrap_or(false))
 }
 
-/// 动态 fs scope 的命令层校验：路径必须位于当前库根内，或是应用内部路径。
-/// 库根未设置时放行（兼容库未初始化的启动阶段），但 grant_fs_scope 一旦调用即生效。
+/// 动态 fs scope 的命令层校验：路径必须位于当前库根内，或是应用内部路径 / 显式授权路径。
+/// 库根未设置（无库启动期）时不再无条件放行：仅放行 OS「打开方式」或文件对话框登记的
+/// 白名单路径。grant_fs_scope 一旦写入库根即按库根校验，空路径会把状态清回 None（回落到白名单）。
 fn ensure_path_in_library_scope(
   path: &str,
   state: &AppState,
   app: &tauri::AppHandle,
 ) -> Result<(), String> {
   let root = match state.library_root.lock() { Ok(g) => g.clone(), Err(_) => return Err("scope state poisoned".into()) };
-  let Some(root) = root else { return Ok(()) };
   let p = std::path::Path::new(path);
   let canon = std::fs::canonicalize(p).map_err(|e| format!("路径不可访问: {e}"))?;
-  let root_canon = std::fs::canonicalize(&root).map_err(|e| format!("库根不可访问: {e}"))?;
-  if canon.starts_with(&root_canon) { return Ok(()); }
+
+  if let Some(root) = root {
+    let root_canon = std::fs::canonicalize(&root).map_err(|e| format!("库根不可访问: {e}"))?;
+    if canon.starts_with(&root_canon) { return Ok(()); }
+  } else {
+    // 无库启动期：只放行用户显式登记过的文件（打开方式事件 / 文件对话框）
+    let allowed = match state.open_paths.lock() {
+      Ok(paths) => paths.iter().any(|allowed| canon == *allowed),
+      Err(_) => false,
+    };
+    if allowed { return Ok(()); }
+  }
+
   if is_internal_app_path(p, app) { return Ok(()); }
-  Err("路径不在当前库范围内，已拒绝访问".into())
+  Err("路径不在当前库范围内，且未通过文件选择授权，已拒绝访问".into())
+}
+
+// ============================================================
+// 系统钥匙串：敏感凭据不再明文落盘（flymd-settings.json / local.json）
+// ============================================================
+// 统一 service 名；调用方用带命名空间的 key（如 s3:<lib>:accessKeyId）区分凭据。
+const KEYRING_SERVICE: &str = "flymd";
+
+fn keyring_entry(key: &str) -> Result<keyring::Entry, String> {
+  if key.is_empty() || key.len() > 512 {
+    return Err("凭据 key 非法".into());
+  }
+  keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| format!("打开钥匙串失败: {e}"))
+}
+
+/// 读取凭据。返回 None 表示钥匙串中没有该条目（与真正的错误区分开）。
+#[tauri::command]
+async fn secret_get(key: String) -> Result<Option<String>, String> {
+  let entry = keyring_entry(&key)?;
+  match entry.get_password() {
+    Ok(v) => Ok(Some(v)),
+    Err(keyring::Error::NoEntry) => Ok(None),
+    Err(e) => Err(format!("读取凭据失败: {e}")),
+  }
+}
+
+/// 写入凭据（已存在则覆盖）。
+#[tauri::command]
+async fn secret_set(key: String, value: String) -> Result<(), String> {
+  let entry = keyring_entry(&key)?;
+  entry.set_password(&value).map_err(|e| format!("保存凭据失败: {e}"))
+}
+
+/// 删除凭据。
+#[tauri::command]
+async fn secret_delete(key: String) -> Result<(), String> {
+  let entry = keyring_entry(&key)?;
+  match entry.delete_credential() {
+    Ok(()) => Ok(()),
+    Err(keyring::Error::NoEntry) => Ok(()),
+    Err(e) => Err(format!("删除凭据失败: {e}")),
+  }
+}
+
+/// 登记一个「用户通过文件对话框显式选择」的路径到无库启动期白名单。
+/// 仅宿主内部可调用（已加入 PLUGIN_INVOKE_DENYLIST）；只接受已存在的普通文件，
+/// 防止渲染层借此把任意目录塞进白名单。
+#[tauri::command]
+async fn grant_open_path(path: String, state: State<'_, AppState>) -> Result<(), String> {
+  validate_any_path_arg(&path)?;
+  let p = std::path::PathBuf::from(&path);
+  if !p.is_absolute() { return Err("路径必须是绝对路径".into()); }
+  let canon = std::fs::canonicalize(&p).map_err(|e| format!("路径不可访问: {e}"))?;
+  if !canon.is_file() { return Err("只能授权已存在的普通文件".into()); }
+  if let Ok(mut paths) = state.open_paths.lock() {
+    if !paths.contains(&canon) { paths.push(canon); }
+  }
+  Ok(())
 }
 
 #[tauri::command]
@@ -4963,12 +5048,9 @@ async fn get_pending_open_path(state: State<'_, PendingOpenPath>) -> Result<Opti
 }
 
 #[tauri::command]
-async fn move_to_trash(path: String, root: Option<String>) -> Result<(), String> {
-  // 越权防护：前端传入库根时强制校验（见 ensure_inside_root）。
-  // root 为 None 时不校验 —— 供删除库外文件（如上传缓存）的既有调用方使用。
-  if let Some(r) = root.as_deref() {
-    ensure_inside_root(r, &path)?;
-  }
+async fn move_to_trash(path: String, root: String) -> Result<(), String> {
+  // 越权防护：root 必填，任何删除都强制校验（见 ensure_inside_root）。
+  ensure_inside_root(&root, &path)?;
   // 使用 trash crate 跨平台移动到回收站
   tauri::async_runtime::spawn_blocking(move || {
     trash::delete(path).map_err(|e| format!("move_to_trash error: {e}"))
@@ -4979,12 +5061,10 @@ async fn move_to_trash(path: String, root: Option<String>) -> Result<(), String>
 }
 
 #[tauri::command]
-async fn force_remove_path(path: String, root: Option<String>) -> Result<(), String> {
+async fn force_remove_path(path: String, root: String) -> Result<(), String> {
   use std::fs;
-  // 越权防护：同 move_to_trash
-  if let Some(r) = root.as_deref() {
-    ensure_inside_root(r, &path)?;
-  }
+  // 越权防护：root 必填，任何删除都强制校验（同 move_to_trash）
+  ensure_inside_root(&root, &path)?;
   let pathbuf = std::path::PathBuf::from(path);
   tauri::async_runtime::spawn_blocking(move || {
     if pathbuf.is_dir() {

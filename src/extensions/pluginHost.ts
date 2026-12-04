@@ -20,6 +20,38 @@ import type { Store } from '@tauri-apps/plugin-store'
 import { getLibraryScope } from '../core/libraryConfig'
 import { readLibraryPrivate, writeLibraryPrivate } from '../core/libraryPrivate'
 import { readTextFileAnySafe, writeTextFileAnySafe } from '../core/fsSafe'
+import { credentialKey, readCredential, writeCredential } from '../core/secureStore'
+
+// 插件配置中的敏感字段不落盘，实际值存系统钥匙串。
+// 仅对已知内置插件的已知 key 做定向处理，避免把所有插件配置都当作凭据。
+const PLUGIN_SECRET_CONFIG: Record<string, { key: string; fields: string[] }> = {
+  'ai-assistant': { key: 'ai.config', fields: ['apiKey'] },
+}
+
+/** 读取插件配置时，把敏感字段替换为钥匙串中的真实值（不影响入参）。 */
+async function hydratePluginConfig(pluginId: string, key: string, value: any): Promise<any> {
+  const rule = PLUGIN_SECRET_CONFIG[pluginId]
+  if (!rule || key !== rule.key || !value || typeof value !== 'object') return value
+  const out = { ...value }
+  for (const field of rule.fields) {
+    const plain = typeof out[field] === 'string' ? out[field] : ''
+    out[field] = await readCredential(credentialKey('plugin', pluginId + ':' + key, field), plain)
+  }
+  return out
+}
+
+/** 写入插件配置前，把敏感字段移到钥匙串，配置里只留空串。 */
+async function stripPluginConfig(pluginId: string, key: string, value: any): Promise<any> {
+  const rule = PLUGIN_SECRET_CONFIG[pluginId]
+  if (!rule || key !== rule.key || !value || typeof value !== 'object') return value
+  const out = { ...value }
+  for (const field of rule.fields) {
+    const v = typeof out[field] === 'string' ? out[field] : ''
+    if (v) await writeCredential(credentialKey('plugin', pluginId + ':' + key, field), v)
+    out[field] = ''
+  }
+  return out
+}
 import { ensurePdfjsWorker } from '../core/pdfWorker'
 import { PLUGINS_DIR } from '../core/configBackup'
 import { sanitizePluginId, sanitizePluginRelPath } from './pluginPath'
@@ -106,6 +138,12 @@ import type { InstalledPlugin } from './runtime'
 export const PLUGIN_INVOKE_DENYLIST: ReadonlySet<string> = new Set<string>([
   // 动态 fs scope 授予：宿主内部命令，插件不可调用
   'grant_fs_scope',
+  // 无库启动期打开文件白名单登记：宿主内部命令，插件不可调用
+  'grant_open_path',
+  // 系统钥匙串凭据读写：宿主内部命令，插件不可调用（防止插件窃取/覆写用户凭据）
+  'secret_get',
+  'secret_set',
+  'secret_delete',
   // 破坏性 / 权限提升
   'move_to_trash',
   'write_file_atomic',
@@ -1229,7 +1267,7 @@ export function createPluginHost(
             if (!store) return null
             const all =
               ((await store.get('plugin:' + p.id)) as any) || {}
-            return all[key]
+            return await hydratePluginConfig(p.id, key, all[key])
           } catch {
             return null
           }
@@ -1240,7 +1278,7 @@ export function createPluginHost(
             if (!store) return
             const all =
               ((await store.get('plugin:' + p.id)) as any) || {}
-            all[key] = value
+            all[key] = await stripPluginConfig(p.id, key, value)
             await store.set('plugin:' + p.id, all)
             await store.save()
           } catch {}
@@ -2940,7 +2978,7 @@ export function createPluginHost(
               if (!store) return null
               const all =
                 ((await store.get('plugin:' + p.id)) as any) || {}
-              return all[key]
+              return await hydratePluginConfig(p.id, key, all[key])
             } catch {
               return null
             }
@@ -2951,7 +2989,7 @@ export function createPluginHost(
               if (!store) return
               const all =
                 ((await store.get('plugin:' + p.id)) as any) || {}
-              all[key] = value
+              all[key] = await stripPluginConfig(p.id, key, value)
               await store.set('plugin:' + p.id, all)
               await store.save()
             } catch {}

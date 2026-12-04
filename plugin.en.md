@@ -79,6 +79,8 @@ my-plugin/
 - `description` (optional): Plugin functionality description
 - `main` (required): Plugin entry file, defaults to `main.js`
 - `minHostVersion` (optional): Minimum required flyMD version. Installation will be rejected if user's flyMD version is lower, prompting them to upgrade
+- `assets` (optional): List of plugin-relative paths of resource files to download together with the plugin (e.g. `assets/icon.png`)
+- `integrity` (optional, strongly recommended): Map of plugin files to their SHA-256 digests. Every file is verified during installation and any mismatch aborts it. See "Integrity Verification (`integrity`)" below
 - `i18n` (optional, recommended): Multi-language metadata organized by language code, e.g.:
   - `i18n.en.name` / `i18n.en.description`: English name and description
   - Current host versions do not rely on this field yet, but future versions may prefer it when rendering the marketplace in different languages. Pre-populating it makes your plugin more future-proof.
@@ -125,7 +127,7 @@ In flyMD:
 1. Click the "Extensions" button in the menu bar
 2. Enter in the extension installation input box:
    - GitHub repository: `username/repository` or `username/repository@branch`
-   - HTTP URL: `https://example.com/path/to/manifest.json`
+   - HTTPS URL: `https://example.com/path/to/manifest.json` (plaintext `http://` is always rejected)
 3. Click the "Install" button
 
 ## Plugin Structure
@@ -176,6 +178,111 @@ When users try to install this plugin on flyMD 0.3.4 or lower, they will receive
 This extension requires flyMD 0.3.5 or higher, current version is 0.3.4.
 Please upgrade flyMD before installing this extension.
 ```
+
+#### Integrity Verification (`integrity`)
+
+`integrity` is an optional but strongly recommended field that declares the SHA-256 digest of each plugin file. During installation the host downloads every file and compares its digest; **any mismatch aborts the installation** (fail-closed — it never degrades to "skip verification and install anyway").
+
+Plugins run with application privileges (they can read and write local files and access the network), so digest verification is the last line of defense against replaced download content.
+
+```json
+{
+  "id": "my-plugin",
+  "name": "My Plugin",
+  "version": "1.0.0",
+  "main": "main.js",
+  "assets": ["assets/icon.png"],
+  "integrity": {
+    "main.js": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae",
+    "assets/icon.png": "af79065f0f07a329816cabf70809e8b9e9a9084e6d65001633e6c915e2797bba"
+  }
+}
+```
+
+**Digest format**
+
+- The value must be a **64-character hexadecimal** SHA-256 digest, case-insensitive; an optional `sha256:` or `sha256-` prefix is accepted (e.g. `sha256-2eeb09…`).
+- Anything else is invalid: base64, a length other than 64, non-hexadecimal characters, non-strings. The host does not "guess" the format — an invalid digest rejects the installation.
+- Keys are plugin-relative paths (`\` is normalized to `/`) and go through the same sanitization as `main` / `assets`: `..`, absolute paths, drive letters and colons, NUL and control characters, and Windows reserved names are all rejected.
+- At most 500 entries (the same limit as `assets`).
+
+**What is hashed (important)**
+
+The digest is computed over the **raw bytes of the downloaded content**, so it matches the command line exactly:
+
+```bash
+shasum -a 256 main.js                 # macOS
+sha256sum main.js                    # Linux
+certutil -hashfile main.js SHA256    # Windows
+```
+
+Both the main file and the assets are fetched as binary, so a UTF-8 BOM, line endings (CRLF / LF) and file encoding do **not** affect the digest. Hash the file itself — do not hash content that was decoded to text and re-encoded, because that strips the BOM and will not match what the host computes.
+
+**Coverage**
+
+- Once `integrity` is declared it **must** include an entry for `main`, otherwise the installation is rejected (this prevents "looks verified, but the main file is not").
+- Every file listed in `assets` may declare a digest; assets without one are not verified.
+- Plugins without `integrity` can still be installed (backward compatible), but they have no tamper protection.
+- Installing from a **local folder** performs no digest verification (the files come from the user, not from the network).
+
+**How to generate**
+
+```bash
+# single files
+shasum -a 256 main.js assets/icon.png
+
+# generate the whole integrity block for a manifest (Node 18+, no dependencies)
+node -e '
+const fs = require("fs"), c = require("crypto");
+const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+const files = [m.main || "main.js", ...(m.assets || [])];
+m.integrity = Object.fromEntries(
+  files.map((f) => [f, c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")])
+);
+fs.writeFileSync("manifest.json", JSON.stringify(m, null, 2) + "\n");
+'
+```
+
+Plugins shipped inside the flyMD repository can simply run `pnpm plugins:integrity` (idempotent; add `--check` to verify without writing, which exits with code 1 when something is off).
+
+> ⚠️ **Regenerate the digests after changing any plugin file.** When a digest does not match the file, installation fails for the user — this is intended behavior, not a bug.
+
+**What happens on verification failure**
+
+The main file is verified before anything is written to disk; assets are verified one by one, each before it is written. Any failure throws and aborts the installation:
+
+| Case | Error message | Side effects |
+|---|---|---|
+| Main file digest mismatch | `扩展主文件 SHA-256 校验失败: main.js（期望 …，实际 …）` | No files written |
+| Asset digest mismatch | `扩展资源 SHA-256 校验失败: assets/icon.png（期望 …，实际 …）` | Installation aborted; already written files are not registered as installed, so they are never activated |
+| Invalid digest format | `manifest integrity 摘要格式非法（需 64 位十六进制）: main.js` | Rejected before the main file is downloaded |
+| Invalid / empty path | `manifest integrity 含非法路径: …` / `manifest integrity 含空路径: …` | Rejected before the main file is downloaded |
+| Too many entries | `manifest integrity 条目过多（>500）` | Rejected before the main file is downloaded |
+| `integrity` declared but `main` not covered | `manifest integrity 未覆盖主文件: main.js` | No files written |
+| Conflicts with the digest pinned by the marketplace index | `主文件摘要冲突：manifest integrity 与安装来源声明的 sha256 不一致` | No files written |
+
+The error messages above are emitted verbatim by the host installer, so they are in Chinese.
+
+**Relation to the marketplace index**
+
+A marketplace index entry can additionally pin the main file digest:
+
+```json
+{
+  "id": "my-plugin",
+  "install": {
+    "type": "manifest",
+    "ref": "https://example.com/my-plugin/manifest.json",
+    "sha256": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae"
+  }
+}
+```
+
+`install.sha256` pins the file referenced by `main` and acts as a cross-origin trust anchor: even if the manifest itself is replaced, an attacker cannot make the main file pass verification. When both are present they must be identical, otherwise the installation is rejected as a digest conflict.
+
+**Download source requirements**
+
+The installation source must be **HTTPS**: plaintext `http://` manifest URLs and marketplace index URLs are always rejected (`扩展安装仅支持 HTTPS 地址（已拒绝明文 HTTP）`). The GitHub shorthand `username/repo[@branch]` always resolves to HTTPS.
 
 ## Plugin API
 

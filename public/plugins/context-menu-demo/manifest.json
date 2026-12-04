@@ -10,5 +10,8 @@
       "description": "Demonstrates the context menu API, including text transforms and formatting utilities."
     }
   },
-  "main": "main.js"
+  "main": "main.js",
+  "integrity": {
+    "main.js": "f179669262be5cb73020c5a89390c6a83b033fa3a8f2c62a612e6ee8bc6fc728"
+  }
 }
