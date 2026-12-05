@@ -327,13 +327,16 @@ describe('安装完整性校验（SHA-256）', () => {
     expect(mem.writes).toHaveLength(0)
   })
 
-  it('未声明 integrity 且未钉死摘要时保持旧行为（存量插件兼容）', async () => {
+  it('未声明 integrity 且未钉死摘要时拒绝安装（远端来源必须存在可校验摘要）', async () => {
+    // 旧行为：expectedMain 为 null 时 `if (expectedMain && ...)` 不成立 → 完全不校验就放行。
+    // 现在 fail-closed：远端来源一个摘要都没有时直接拒绝安装。
     route({ id: 'legacy', main: 'main.js' })
-    const rec = await installPluginFromGitCore(BASE, undefined, {
-      appVersion: APP_VERSION,
-      store: makeStore(),
-    })
-    expect(rec.id).toBe('legacy')
-    expect(rec.mainSha256).toBe(MAIN_HASH)
+    await expect(
+      installPluginFromGitCore(BASE, undefined, {
+        appVersion: APP_VERSION,
+        store: makeStore(),
+      }),
+    ).rejects.toThrow(/摘要/)
+    expect(mem.writes).toHaveLength(0)
   })
 })

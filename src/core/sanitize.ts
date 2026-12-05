@@ -4,6 +4,7 @@
 // 消毒之后才由各自渲染器写入 DOM），并剥离：
 // - 所有事件属性与 javascript: URL（DOMPurify 默认行为）
 // - style 属性：可构造 `position:fixed;inset:0;z-index:99999` 的全屏伪 UI 覆盖层
+// - style 元素：文档级 CSS 注入（同样的覆盖层/视觉欺骗，但作用域是整个预览文档）
 // - form/input(非 checkbox)/button/dialog 等可伪装登录/确认框的节点
 // data-* 保留给 KaTeX 占位符（data-math）与 Mermaid 占位（class 即可）。
 export const PREVIEW_SANITIZE_CONFIG = {
@@ -20,6 +21,21 @@ export const PREVIEW_SANITIZE_CONFIG = {
     'dialog', 'template', 'slot', 'marquee', 'select', 'textarea', 'button',
     // SVG 只用于 callout 图标；image/use/foreignObject 可被用来加载外部资源或嵌套 HTML
     'image', 'use', 'foreignObject',
+    // 禁止 <style> **元素**（FORBID_ATTR:['style'] 只管行内 style 属性）：
+    // DOMPurify 的 html profile 默认允许 <style>，而 markdown-it 以 html:true 渲染
+    // （core/previewRenderer.ts），恶意 .md 因此能注入**文档级 CSS**：样式作用于整个
+    // 预览文档，而不是单个元素。结果是预览面板内的视觉欺骗与内容遮蔽 ——
+    // 例如 `*{position:fixed;inset:0;z-index:99999;background:#fff}` 构造全屏固定
+    // 定位遮罩盖住原文，`:root{opacity:.05}` 让正文几乎不可见，伪造成按钮诱导点击。
+    // 这不构成脚本执行（Tauri CSP 的 style-src 为 'self' 'unsafe-inline' blob:，
+    // 不含 http/https，@import 外部样式表会被 CSP 拦截），但足以欺骗阅读者。
+    //
+    // Mermaid 例外：mermaid 走独立配置 MERMAID_SVG_SANITIZE_CONFIG（core/mermaidSanitize.ts），
+    // 那里**允许** <style>，不受本配置影响 —— 因为 mermaid 的主题 CSS（节点填充色、
+    // 字体、边样式）就写在自己的 <style> 里，剥掉后图表会彻底失去配色；且那份 CSS
+    // 由 mermaid 自身生成，不是用户可控内容，另有 scrubSvgCss 清洗 url()/@import。
+    // KaTeX 输出是元素 + 类名，不依赖 <style> 元素。
+    'style',
   ],
 } as const
 

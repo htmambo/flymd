@@ -124,6 +124,17 @@ const PROTECTED_TECH_DIRS: &[&str] = &[
     ".terraform",
 ];
 
+/// 平台文件系统是否**大小写不敏感**。
+///
+/// 平台判定**只保留在这一处**；其余函数一律通过**显式布尔参数**接收大小写策略，
+/// 内部不读平台（便于在任意平台上验证两种语义）。
+///
+/// ⚠️ 写法必须是**两次显式比较**：macOS 的 `target_os` 是 `macos`
+/// （`darwin` 是内核名，不是 `target_os`），写成 `cfg!(target_os = "darwin")`
+/// 会在编译期恒为 `false`——折叠永远不生效，macOS/Windows 上 `.GIT` 这类变体
+/// 会静默绕过排除边界。同理，也不能写成任何「恒真」的表达式（如 `true || ...`）。
+pub const CASE_INSENSITIVE_FS: bool = cfg!(windows) || cfg!(target_os = "macos");
+
 /// 生效的排除配置。
 #[derive(Debug, Clone, Default)]
 pub struct McpConfig {
@@ -270,14 +281,34 @@ impl McpConfig {
     }
 
     /// 判断某个**目录**（相对库根，如 `media/88-Template`）是否应被排除。
+    ///
+    /// 既有语义：**总是大小写不敏感**（规则与路径都折叠成小写后比较）——
+    /// 这条语义对全部既有调用方（索引、插件批量过滤、桌面应用）保持不变。
     pub fn is_excluded_dir(&self, rel_dir: &str) -> bool {
-        let lower = normalize_pattern(rel_dir);
+        self.is_excluded_dir_with(rel_dir, true)
+    }
+
+    /// 目录排除判定的内部实现：**大小写策略由调用方显式决定**。
+    ///
+    /// 路径与规则**用同一套策略**归一化——半折叠（路径折叠、规则不折叠）
+    /// 会让 `.GIT` 在 Linux 上被 `.git` 规则误伤，或反过来让 `.git` 逃过规则。
+    ///
+    /// - `case_insensitive = true`：路径与规则都折叠成小写（既有语义；
+    ///   也是 Windows / macOS 这类大小写不敏感文件系统的真实语义）
+    /// - `case_insensitive = false`：路径与规则都按字面比较（Linux 的真实语义——
+    ///   `.GIT` 与 `.git` 在大小写敏感的文件系统上是**两个不同的目录**）
+    ///
+    /// 规则**来源**的判定（`library_allow` / `trusted_exclude`）始终用折叠形式：
+    /// 「这条 allow 是否来自库级（不可信）配置」与路径大小写无关，
+    /// 否则大小写策略一变，这条边界结论就会跟着变。
+    fn is_excluded_dir_with(&self, rel_dir: &str, case_insensitive: bool) -> bool {
+        let lower = normalize_dir(rel_dir, case_insensitive);
         if lower.is_empty() {
             return false;
         }
         // allow 优先：命中 allow 的目录、allow 目录之下的子目录，都不排除。
         for a in &self.allow {
-            let al = normalize_pattern(a);
+            let al = normalize_dir(a, case_insensitive);
             if al.is_empty() {
                 continue;
             }
@@ -292,15 +323,16 @@ impl McpConfig {
             // 也无权覆盖可信来源（用户级 / 命令行）的排除规则：
             // 库可能来自压缩包或 WebDAV 同步，它只能**收窄** AI 视野。
             // 用户级配置不受此限——那是用户自己机器上的信任决定。
-            if self.is_library_allow(&al)
-                && (is_protected_path(&lower) || self.hits_trusted_exclude(&lower))
+            if self.is_library_allow(&normalize_pattern(a))
+                && (is_protected_path(&normalize_pattern(rel_dir))
+                    || self.hits_trusted_exclude(&normalize_pattern(rel_dir)))
             {
                 continue;
             }
             return false;
         }
         for e in &self.exclude {
-            let el = normalize_pattern(e);
+            let el = normalize_dir(e, case_insensitive);
             if el.is_empty() {
                 continue;
             }
@@ -328,6 +360,45 @@ impl McpConfig {
         self.is_excluded_dir(&rel_parent)
     }
 
+    /// 判断**规范化后**（canonicalize 之后）相对库根的路径是否落在被排除目录里。
+    ///
+    /// 这是**按真实目标**判定的入口：调用方先用 `canonicalize()` 把请求路径解析成
+    /// 真实路径，再 `strip_prefix(root)` 得到规范化相对路径，交给这里判定。
+    /// 因此「经符号链接指向排除目录」的路径同样会被拒——
+    /// 判定用的必须是**解析后**的路径，不能是客户端给的原始路径。
+    ///
+    /// 判定覆盖目标的**每一级父目录**：
+    /// - 目标本身在排除目录内 → 拒绝
+    /// - 目标在排除目录的子目录内 → 拒绝
+    ///
+    /// 大小写策略按**平台文件系统**的实际语义决定
+    /// （[`CASE_INSENSITIVE_FS`]）：Windows / macOS 折叠，Linux 按字面比较
+    /// （Linux 上 `.GIT` 与 `.git` 是两个不同的目录）。
+    pub fn is_excluded_canonical_rel(&self, rel_canonical: &str) -> bool {
+        self.is_excluded_canonical_rel_with(rel_canonical, CASE_INSENSITIVE_FS)
+    }
+
+    /// 同 [`Self::is_excluded_canonical_rel`]，但大小写策略由调用方**显式**指定。
+    ///
+    /// 平台判定只在 [`Self::is_excluded_canonical_rel`] 这一个调用点发生；
+    /// 这里把策略做成参数，是为了让「折叠」与「字面」两种语义都能在**任意平台**
+    /// 上被单测直接验证（否则 Linux 上折叠分支永远不会被执行到）。
+    pub fn is_excluded_canonical_rel_with(
+        &self,
+        rel_canonical: &str,
+        case_insensitive: bool,
+    ) -> bool {
+        let segs = normalize_segments(rel_canonical, case_insensitive);
+        // 逐级父目录判定（目标自身的文件名不参与——它不是目录）
+        for i in 1..segs.len() {
+            let prefix = segs[..i].join("/");
+            if self.is_excluded_dir_with(&prefix, case_insensitive) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 批量判断：给一批相对库根的文件路径，返回其中**被排除**的那些。
     ///
     /// 桌面应用侧用它给插件做批量过滤——一次 IPC 判定一批，
@@ -347,8 +418,48 @@ impl McpConfig {
 /// 归一化一个匹配模式：去首尾空白与 `/`，转小写。
 ///
 /// 大小写不敏感是既有语义，这里统一在一处处理。
+///
+/// ⚠️ **总是**小写，且保留路径中间的连续 `/`——既有测试
+/// （`大小写不敏感`、`含斜杠的模式只按路径前缀匹配`）钉死了这两个语义，
+/// 因此这里**不复用** [`normalize_segments`]：那个纯函数按段拆分、会丢弃空段。
+/// 需要「按平台决定是否折叠」的路径判定走 [`normalize_segments`]。
 fn normalize_pattern(pattern: &str) -> String {
     pattern.trim().trim_matches('/').to_lowercase()
+}
+
+/// 路径归一化的**纯函数**：分隔符统一为 `/`，按需折叠大小写。
+///
+/// 大小写折叠由**显式布尔参数**决定，函数内部**不读平台**——
+/// 平台判定只在调用点（[`CASE_INSENSITIVE_FS`]）决定参数值。
+/// 这样「折叠」与「字面」两种语义都能在任意平台上被单测直接验证。
+///
+/// - `case_insensitive = true`：每段转小写（Windows / macOS 的真实语义）
+/// - `case_insensitive = false`：保留原样（Linux 的真实语义）
+pub fn normalize_segments(raw: &str, case_insensitive: bool) -> Vec<String> {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if case_insensitive {
+                s.to_lowercase()
+            } else {
+                s.to_string()
+            }
+        })
+        .collect()
+}
+
+/// 按大小写策略归一化一个路径或规则片段。
+///
+/// - `case_insensitive = true`：沿用既有的 [`normalize_pattern`]（折叠、保留连续 `/`）
+/// - `case_insensitive = false`：按 [`normalize_segments`] 的字面语义（分隔符统一为 `/`）
+fn normalize_dir(raw: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        normalize_pattern(raw)
+    } else {
+        normalize_segments(raw, false).join("/")
+    }
 }
 
 /// 判断路径里是否含有**受保护的技术目录**（按目录名任意层级判断）。

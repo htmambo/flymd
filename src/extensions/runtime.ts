@@ -426,6 +426,39 @@ export function parseRepoInput(inputRaw: string): {
   return null
 }
 
+// 解析手填安装输入：把 "#sha256=<64位十六进制>" 片段从来源地址里摘出来。
+//
+// 为什么手填入口也要带摘要：
+// manifest 与 main.js 是同源同次下载的，manifest 自声明的 integrity 只是"下载内容
+// 与自己的声明一致"，攻击者控制来源后两者可同时替换，恒等式恒成立 → 没有跨来源
+// 信任锚。用户手填 URL 时同样没有索引钉死值可用，只能由用户自己把期望摘要带上。
+//
+// 摘要格式非法一律抛错（fail-closed）：宁可让用户改对，也不要猜摘要格式。
+export function parseManualInstallInput(inputRaw: string): {
+  source: string
+  sha256?: string
+} {
+  const input = String(inputRaw || '').trim()
+  const hashIdx = input.indexOf('#')
+  if (hashIdx < 0) return { source: input }
+  const source = input.slice(0, hashIdx).trim()
+  const fragment = input.slice(hashIdx + 1).trim()
+  if (!/^sha256=/i.test(fragment)) {
+    // 只支持 "#sha256=<64位十六进制>" 一种片段：其余片段会被原样拼进
+    // manifest URL 得到一个必然 404 的地址，不如直接说清楚。
+    throw new Error('无法识别的地址片段，仅支持 "#sha256=<64位十六进制>"（用于指定期望摘要）')
+  }
+  const raw = fragment.slice('sha256='.length).trim()
+  const hex = normalizeSha256Hex(raw)
+  if (!hex) {
+    throw new Error('sha256 格式非法（需 64 位十六进制）')
+  }
+  if (!source) {
+    throw new Error('缺少安装来源（"#sha256=…" 之前必须是扩展地址）')
+  }
+  return { source, sha256: hex }
+}
+
 // 安装版本比较：只认数字和点，不做乱七八糟的 semver 扩展
 export function compareVersions(a?: string, b?: string): number {
   if (!a || !b) return 0
@@ -799,9 +832,20 @@ export async function installPluginFromGitCore(
   if (pinned && declaredMain && pinned !== declaredMain) {
     throw new Error('主文件摘要冲突：manifest integrity 与安装来源声明的 sha256 不一致')
   }
+  // ===== 兜底：远端来源一个摘要都没有 → 拒绝安装 =====
+  // 没有钉死摘要、manifest 也没声明 integrity 时，此前 expectedMain 为 null，
+  // 下面的 `if (expectedMain && ...)` 直接不成立 → **完全不校验**就放行。
+  //
+  // 注意这只针对远端安装（本函数）：本地安装走 installPluginFromLocalCore，
+  // 本地目录没有跨来源信任锚是设计如此，其"落盘后自算 mainSha256"的语义不变。
   const expectedMain = pinned || declaredMain || null
+  if (!expectedMain) {
+    throw new Error(
+      '安装来源未提供可校验的 SHA-256 摘要，已拒绝安装（远端安装必须带钉死摘要，或由 manifest 声明完整性）',
+    )
+  }
   const mainSha256 = sha256Hex(mainBytes)
-  if (expectedMain && mainSha256 !== expectedMain) {
+  if (mainSha256 !== expectedMain) {
     throw new Error(
       `扩展主文件 SHA-256 校验失败: ${mainRel}（期望 ${expectedMain}，实际 ${mainSha256}）`,
     )

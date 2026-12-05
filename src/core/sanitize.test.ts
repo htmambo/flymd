@@ -4,7 +4,7 @@
 // 2) 配置必须保留 KaTeX/Mermaid/任务列表占位结构，同时剥离事件属性与高危标签
 import { describe, it, expect, afterEach } from 'vitest'
 import DOMPurify from 'dompurify'
-import { sanitizePreviewWith, shouldSanitizePreview } from './sanitize'
+import { sanitizePreviewWith, shouldSanitizePreview, PREVIEW_SANITIZE_CONFIG } from './sanitize'
 
 const sanitize = (html: string) => sanitizePreviewWith(DOMPurify, html)
 
@@ -127,5 +127,102 @@ describe('PREVIEW_SANITIZE_CONFIG', () => {
     const out = sanitize('<script>alert(1)</script><img src="x" onerror="alert(2)">')
     expect(out).not.toContain('<script')
     expect(out).not.toContain('onerror')
+  })
+})
+
+// <style> 元素注入防护（文档级 CSS 注入 → 预览内视觉欺骗）
+//
+// 背景：FORBID_ATTR:['style'] 只禁**行内 style 属性**，而 FORBID_TAGS 原本不含
+// 'style'，DOMPurify 的 html profile 默认允许 <style> 元素。markdown-it 以
+// html:true 渲染（core/previewRenderer.ts），恶意 .md 因此可以注入文档级 CSS：
+//   <div><style>*{position:fixed;inset:0;z-index:99999;background:#fff}</style>…
+// 可以在预览面板内构造全屏固定定位遮罩、伪装按钮、隐藏原文 —— 属于视觉欺骗，
+// 不构成脚本执行（Tauri CSP 的 style-src 不含 http/https，外部样式表被拦截）。
+//
+// 兼容性：Mermaid 走独立配置 MERMAID_SVG_SANITIZE_CONFIG（core/mermaidSanitize.ts），
+// 那里**允许** <style>（mermaid 主题 CSS 的载体）且对 <style> 内容另有 CSS 清洗，
+// 不受本次改动影响；KaTeX 输出是元素 + 类名，不依赖 <style> 元素。
+describe('<style> 元素注入防护', () => {
+  it('剥离嵌套在普通元素里的 <style>（文档级 CSS 注入）', () => {
+    const out = sanitize('<div><style>body{background:red}</style></div>')
+    expect(out).not.toContain('<style')
+    expect(out).not.toContain('background:red')
+    // 外层容器保留（只剥离 style 元素本身，不连带删除正常内容）
+    expect(out).toContain('<div>')
+  })
+
+  it('剥离可构造全屏覆盖层的 <style>（保留正文文本）', () => {
+    const out = sanitize('<div><style>*{position:fixed;inset:0;z-index:99999;background:#fff}</style>内容</div>')
+    expect(out).not.toContain('<style')
+    expect(out).not.toContain('position:fixed')
+    expect(out).toContain('内容')
+  })
+
+  it('剥离 SVG 内的 <style>（含 @import 外部样式表）', () => {
+    const out = sanitize('<svg><style>@import url(//evil/x.css)</style></svg>')
+    expect(out).not.toContain('<style')
+    expect(out).not.toContain('@import')
+    expect(out).toContain('<svg')
+  })
+
+  it('剥离嵌套在 SVG 子元素里的 <style>', () => {
+    const out = sanitize('<svg><g><style>body{color:red}</style></g></svg>')
+    expect(out).not.toContain('<style')
+    expect(out).toContain('<g>')
+  })
+
+  it('剥离大小写变体 <STYLE> / <Style>', () => {
+    const upper = sanitize('<div><STYLE>body{color:red}</STYLE></div>')
+    expect(upper).not.toContain('<style')
+    expect(upper).not.toContain('color:red')
+    const mixed = sanitize('<div><Style>body{color:red}</Style></div>')
+    expect(mixed).not.toContain('<style')
+    expect(mixed).not.toContain('color:red')
+  })
+
+  it('剥离命名空间混淆变体（math / svg foreignObject 内的 <style>）', () => {
+    const math = sanitize('<math><style>body{color:red}</style></math>')
+    expect(math).not.toContain('<style')
+    expect(math).not.toContain('color:red')
+    const fo = sanitize('<svg><foreignObject><style>body{color:red}</style></foreignObject></svg>')
+    expect(fo).not.toContain('<style')
+    expect(fo).not.toContain('color:red')
+  })
+
+  it('配置层面显式禁止 style 元素', () => {
+    const tags = PREVIEW_SANITIZE_CONFIG.FORBID_TAGS as readonly string[]
+    expect(tags.map((t) => String(t).toLowerCase())).toContain('style')
+  })
+
+  it('正常内容不受影响（p / strong / code）', () => {
+    const out = sanitize('<p>文本</p><strong>粗体</strong><code>代码</code>')
+    expect(out).toContain('<p>文本</p>')
+    expect(out).toContain('<strong>粗体</strong>')
+    expect(out).toContain('<code>代码</code>')
+  })
+
+  it('行内 style 属性的既有剥离行为未变', () => {
+    const out = sanitize('<div style="position:fixed;inset:0;z-index:99999;background:#fff">x</div>')
+    expect(out).not.toContain('style=')
+    expect(out).not.toContain('position:fixed')
+    expect(out).toContain('<div>x</div>')
+  })
+
+  it('sanitizePreviewWith 的后处理行为不变（input 移除 / target=_blank 补 rel）', () => {
+    const out = sanitize('<input type="password" placeholder="密码"><input type="checkbox" class="task"><a href="https://example.test" target="_blank">x</a>')
+    expect(out).not.toContain('type="password"')
+    expect(out).toContain('type="checkbox"')
+    expect(out).toContain('target="_blank"')
+    expect(out).toContain('rel="noopener noreferrer"')
+  })
+
+  it('共享配置不会被 DOMPurify 原地改写（cloneSanitizeConfig 语义保持）', () => {
+    const before = JSON.stringify(PREVIEW_SANITIZE_CONFIG.FORBID_TAGS)
+    sanitize('<div><style>body{color:red}</style></div>')
+    sanitize('<svg><style>@import url(//evil/x.css)</style></svg>')
+    expect(JSON.stringify(PREVIEW_SANITIZE_CONFIG.FORBID_TAGS)).toBe(before)
+    // DOMPurify 3.5.1 的 addToSet 会把 'foreignObject' 小写化；共享配置必须保持原样
+    expect(PREVIEW_SANITIZE_CONFIG.FORBID_TAGS as readonly string[]).toContain('foreignObject')
+    expect(PREVIEW_SANITIZE_CONFIG.FORBID_TAGS as readonly string[]).toContain('style')
   })
 })

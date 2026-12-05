@@ -96,6 +96,7 @@ import {
   MAX_PLUGIN_MAIN_CHARS,
   MAX_PLUGIN_MANIFEST_CHARS,
 } from './runtime'
+import { sha256Hex } from '../core/sha256'
 
 const APP_VERSION = '9.9.9'
 const PLUGINS_PREFIX = 'flymd/plugins/'
@@ -176,15 +177,18 @@ describe('installPluginFromGitCore — hostile manifest', () => {
 
   it('恶意 assets 被跳过，合法资源落在插件目录内', async () => {
     const base = 'https://example.test/p/'
+    const main = 'console.log("ok")'
     net.routes.set(
       base + 'manifest.json',
       JSON.stringify({
         id: 'good-plugin',
         main: 'js/main.js',
         assets: ['../escape.png', 'C:/abs.png', 'CON.png', 'img/logo.png', 'ok.png'],
+        // 远端安装必须带可校验摘要（钉死摘要或 manifest 声明的 integrity）
+        integrity: { 'js/main.js': sha256Hex(main) },
       }),
     )
-    net.routes.set(base + 'js/main.js', 'console.log("ok")')
+    net.routes.set(base + 'js/main.js', main)
     net.routes.set(base + 'img/logo.png', new Uint8Array([1, 2, 3]))
     net.routes.set(base + 'ok.png', new Uint8Array([4]))
 
@@ -301,11 +305,18 @@ describe('安装体积上限', () => {
 
   it('超限资源被跳过，其余资源正常安装', async () => {
     const base = 'https://example.test/p/'
+    const main = 'console.log(1)'
     net.routes.set(
       base + 'manifest.json',
-      JSON.stringify({ id: 'asset-plugin', main: 'main.js', assets: ['big.bin', 'ok.png'] }),
+      JSON.stringify({
+        id: 'asset-plugin',
+        main: 'main.js',
+        assets: ['big.bin', 'ok.png'],
+        // 远端安装必须带可校验摘要（钉死摘要或 manifest 声明的 integrity）
+        integrity: { 'main.js': sha256Hex(main) },
+      }),
     )
-    net.routes.set(base + 'main.js', 'console.log(1)')
+    net.routes.set(base + 'main.js', main)
     net.routes.set(base + 'big.bin', new Uint8Array(MAX_PLUGIN_ASSET_BYTES + 1))
     net.routes.set(base + 'ok.png', new Uint8Array([1]))
     const record = await installPluginFromGitCore(base, undefined, {

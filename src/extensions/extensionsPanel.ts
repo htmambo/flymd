@@ -13,12 +13,14 @@ import {
   getEffectivePluginEnableMap,
   setPluginEnabledScoped,
   resolvePinnedUpdateSha256,
+  parseManualInstallInput,
   type InstalledPlugin,
   type PluginUpdateState,
 } from './runtime'
 import { t } from '../i18n'
 import { appendLog } from '../core/logger'
 import { isLikelyLocalPath } from '../core/pathUtils'
+import { normalizeSha256Hex } from '../core/sha256'
 import { getUploaderRaw } from '../uploader/storeConfig'
 
 // 宿主依赖：通过注入避免与 main.ts 形成循环引用
@@ -1142,12 +1144,24 @@ export async function refreshExtensionsUI(): Promise<void> {
           const btnInstall = document.createElement('button'); btnInstall.className = 'btn primary'; btnInstall.textContent = t('ext.install.btn')
           btnInstall.addEventListener('click', async () => {
             try {
-              const pinned = typeof it.install.sha256 === 'string' ? it.install.sha256 : undefined
-              if (!(await confirmInstall(it.install.ref, it.name, pinned))) return
+              const pinned = typeof it.install.sha256 === 'string' ? it.install.sha256 : ''
+              // 市场条目必须钉死主文件摘要（跨来源信任锚）。
+              // 没有摘要时安装核心只能退化为 manifest 自声明的 integrity——而 manifest 与
+              // main.js 同源同次下载，"摘要一致"的恒等式恒成立，等于没有校验。
+              // 因此这里直接拒绝，不做"无摘要也放行"的降级。
+              if (!pinned) {
+                throw new Error('该扩展未提供可校验的 SHA-256 摘要，已拒绝安装')
+              }
+              // 归一化后（大小写/前缀）再传给安装核心，避免两处各自归一化产生漂移
+              const pinnedHex = normalizeSha256Hex(pinned)
+              if (!pinnedHex) {
+                throw new Error('该扩展提供的 SHA-256 摘要格式非法（需 64 位十六进制），已拒绝安装')
+              }
+              if (!(await confirmInstall(it.install.ref, it.name, pinnedHex))) return
               btnInstall.textContent = t('ext.install.btn') + '...'; (btnInstall as HTMLButtonElement).disabled = true
               const rec = await host!.installPluginFromGit(
                 it.install.ref,
-                pinned ? { expectedSha256: pinned } : undefined,
+                { expectedSha256: pinnedHex },
               )
               await host!.activatePlugin(rec)
               try {
@@ -1317,13 +1331,31 @@ function ensureExtensionsOverlayMounted(): void {
     if (!host) return
     const v = (_extInstallInput?.value || '').trim()
     if (!v) return
-    if (!(await confirmInstall(v))) return
     try {
+      // 本地目录安装不受"必须带摘要"限制：本地路径没有跨来源信任锚是设计如此，
+      // 安装核心对本地来源记录的是"落盘后自算的 mainSha256"，用于激活期复验。
+      const isLocal = isLikelyLocalPath(v)
+      // 远端 URL 安装必须自带钉死摘要（用户可用 "#sha256=<64位十六进制>" 片段提供）。
+      // 没有摘要时安装核心只能退化为 manifest 自声明的 integrity——而 manifest 与
+      // main.js 同源同次下载，攻击者控制来源后两者可同时替换，校验恒等式恒成立。
+      let source = v
+      let pinned: string | undefined
+      if (!isLocal) {
+        const parsed = parseManualInstallInput(v)
+        source = parsed.source
+        pinned = parsed.sha256
+        if (!pinned) {
+          throw new Error(
+            '来源未提供可校验的 SHA-256 摘要，已拒绝安装（可用 "#sha256=<64位十六进制>" 指定期望摘要）',
+          )
+        }
+      }
+      if (!(await confirmInstall(source, undefined, pinned))) return
       let rec: InstalledPlugin
-      if (isLikelyLocalPath(v)) {
-        rec = await host.installPluginFromLocal(v)
+      if (isLocal) {
+        rec = await host.installPluginFromLocal(source)
       } else {
-        rec = await host.installPluginFromGit(v)
+        rec = await host.installPluginFromGit(source, { expectedSha256: pinned })
       }
       await host.activatePlugin(rec)
       _extInstallInput!.value = ''

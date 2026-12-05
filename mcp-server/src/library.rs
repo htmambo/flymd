@@ -153,17 +153,22 @@ impl Library {
             }
         }
         let joined = self.root.join(p);
+        // canonicalize 失败（符号链接环、权限不足、目标不存在）→ 一律拒绝，
+        // 不 panic、不放行。
         let canon = joined
             .canonicalize()
-            .map_err(|e| format!("无法访问 {rel}: {e}"))?;
+            .map_err(|e| format!("路径无法解析：{rel}（{e}）"))?;
         if !canon.starts_with(&self.root) {
             return Err(format!("路径越出库根范围: {rel}"));
         }
-        // 落在被排除目录里的文件一律不开放读取——否则 AI 猜到路径仍能读到，
-        // 排除就形同虚设。
-        if self.config.is_excluded_file(&rel.replace('\\', "/")) {
+        // 排除判定必须基于**规范化后**相对库根的路径：
+        // 只看客户端给的原始路径，会被库内符号链接绕过
+        // （`notes/link -> ../.git` 时，原始路径命中不了任何排除规则）。
+        let canon_rel = canonical_rel(&self.root, &canon);
+        if self.config.is_excluded_canonical_rel(&canon_rel) {
             return Err(format!(
                 "路径位于被排除的目录中，不对 MCP 客户端开放: {rel}\n\
+                 规范化路径: {canon_rel}\n\
                  提示：在 <库根>/.flymd/ai-scope.json 的 excludeDirs 里移除对应目录，或用 --exclude 覆盖。"
             ));
         }
@@ -200,16 +205,26 @@ impl Library {
             }
         }
         let joined = self.root.join(p);
-        if joined.exists() {
+        // 目标是符号链接 → 拒绝写入（写穿链接会写到别处）。
+        // 用 symlink_metadata 而非 exists()：**悬空**符号链接（目标不存在）
+        // 的 exists() 是 false，但写穿它同样会落到链接目标上——那是库外。
+        if let Ok(md) = std::fs::symlink_metadata(&joined) {
+            if md.file_type().is_symlink() {
+                return Err(format!("目标是符号链接，拒绝写入: {rel}"));
+            }
+        }
+        // 目标不存在时：`joined` 解析不了，改用「最近的已存在祖先」推算
+        // **写入的真实落点**——祖先里的符号链接在这一步被解析，
+        // 于是 `notes/link/pwned.txt`（link -> ../.git）的落点是 `.git/pwned.txt`，
+        // 会被排除判定拦下。
+        let canon_rel = if joined.exists() {
             let canon = joined
                 .canonicalize()
-                .map_err(|e| format!("无法访问 {rel}: {e}"))?;
+                .map_err(|e| format!("路径无法解析：{rel}（{e}）"))?;
             if !canon.starts_with(&self.root) {
                 return Err(format!("路径越出库根范围: {rel}"));
             }
-            if joined.is_symlink() {
-                return Err(format!("目标是符号链接，拒绝写入: {rel}"));
-            }
+            canonical_rel(&self.root, &canon)
         } else {
             // 目标还不存在：校验最近的已存在祖先目录，确保不会写到库外。
             let mut base = joined
@@ -222,17 +237,40 @@ impl Library {
                     _ => break,
                 }
             }
-            let canon = base
+            let canon_base = base
                 .canonicalize()
-                .map_err(|e| format!("无法访问 {rel}: {e}"))?;
-            if !canon.starts_with(&self.root) {
+                .map_err(|e| format!("路径无法解析：{rel}（{e}）"))?;
+            if !canon_base.starts_with(&self.root) {
                 return Err(format!("路径越出库根范围: {rel}"));
             }
-        }
+            // 尚未创建的尾部路径段：出现符号链接（悬空链接）就拒绝——
+            // 写穿它会落到链接目标上，而那可能已经在库外。
+            let tail = joined.strip_prefix(&base).unwrap_or(Path::new(""));
+            let mut cur = base.clone();
+            for comp in tail.components() {
+                cur.push(comp);
+                if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                    if md.file_type().is_symlink() {
+                        return Err(format!("路径包含符号链接，拒绝写入: {rel}"));
+                    }
+                }
+            }
+            // 祖先之后、尚未创建的路径段原样接到规范化祖先后面 → 写入的真实落点
+            let rest = tail.to_string_lossy().replace('\\', "/");
+            let base_rel = canonical_rel(&self.root, &canon_base);
+            if base_rel.is_empty() {
+                rest
+            } else if rest.is_empty() {
+                base_rel
+            } else {
+                format!("{base_rel}/{rest}")
+            }
+        };
         // 排除目录是用户明确划出的边界，AI 不该往里写。
-        if self.config.is_excluded_file(&rel.replace('\\', "/")) {
+        if self.config.is_excluded_canonical_rel(&canon_rel) {
             return Err(format!(
                 "路径位于被排除的目录中，MCP 客户端不可写入: {rel}\n\
+                 规范化路径: {canon_rel}\n\
                  提示：在 <库根>/.flymd/ai-scope.json 的 excludeDirs 里移除对应目录，或用 --exclude 覆盖。"
             ));
         }
@@ -420,6 +458,17 @@ fn normalize_link_key(s: &str) -> String {
     stem.trim().to_lowercase()
 }
 
+/// 规范化后的绝对路径 → 相对库根的路径（分隔符统一为 `/`）。
+///
+/// 排除判定用的就是这个**规范化相对路径**：符号链接被解析后的真实位置，
+/// 而不是客户端给的原始路径。
+fn canonical_rel(root: &Path, canon: &Path) -> String {
+    canon
+        .strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
 /// 从应用设置文件里读库根。
 fn library_root_from_settings() -> Option<PathBuf> {
     for path in settings_candidates() {
@@ -519,6 +568,114 @@ mod tests {
         p
     }
 
+    /// 正常路径仍然可读可写——修复不能变成「一律拒绝」的过度拦截。
+    #[test]
+    fn 正常路径仍可读写() {
+        let root = tmpdir("normal-path");
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.md"), "# A").unwrap();
+
+        let lib = Library::from_path(&root).unwrap();
+        assert!(
+            lib.resolve_relative("notes/a.md").is_ok(),
+            "普通笔记必须仍可读"
+        );
+        assert!(
+            lib.resolve_write_path("notes/b.md").is_ok(),
+            "普通笔记必须仍可写"
+        );
+        assert!(lib.read_note("notes/a.md").is_ok());
+    }
+
+    /// 折叠语义：大小写变体被折叠后**命中**排除规则。
+    ///
+    /// 平台无关、可在本机直接执行：`case_insensitive` 是显式参数，
+    /// 不依赖运行平台的编译期常量（否则 Linux 上折叠分支永远不会被执行）。
+    #[test]
+    fn 折叠语义下大小写变体被拒() {
+        // `.SSH` 折叠成 `.ssh`；`Library/Keychains` 折叠成 `library/keychains`
+        assert_eq!(
+            flymd_mcp::config::normalize_segments(".SSH", true),
+            vec![".ssh".to_string()]
+        );
+        assert_eq!(
+            flymd_mcp::config::normalize_segments("Library/Keychains", true),
+            vec!["library".to_string(), "keychains".to_string()]
+        );
+
+        // 折叠语义下 `.GIT/...` 与 `.git/...` 等价 → 同样被排除
+        let cfg = McpConfig::with_defaults();
+        assert!(cfg.is_excluded_canonical_rel_with(".git/config", true));
+        assert!(cfg.is_excluded_canonical_rel_with(".GIT/config", true));
+    }
+
+    /// 字面语义：大小写变体**不**被误判成排除规则命中。
+    ///
+    /// 这一条必须走**真实校验入口**（路径级），而不是直接调纯函数——
+    /// 否则调用点把 `case_insensitive` 参数传反了也没人发现。
+    #[test]
+    fn 字面语义下大小写变体不被误判() {
+        let cfg = McpConfig::with_defaults();
+
+        // Linux 上 `.GIT` 与 `.git` 是两个不同的目录 → 字面语义下不该命中 `.git` 规则
+        assert!(
+            !cfg.is_excluded_canonical_rel_with(".GIT/config", false),
+            "字面语义下 `.GIT` 不等于 `.git`，不应被误判为排除"
+        );
+        // 真正的 `.git` 仍然命中
+        assert!(cfg.is_excluded_canonical_rel_with(".git/config", false));
+        // 真正命中的目录名规则照常命中
+        assert!(cfg.is_excluded_canonical_rel_with("media/a.md", false));
+
+        // 平台默认入口按**当前平台**的语义走。
+        // Linux 上 `.GIT` 不被排除；Windows/macOS 上文件系统本身大小写不敏感，
+        // `.GIT` 就是 `.git`，必须被排除。
+        if flymd_mcp::config::CASE_INSENSITIVE_FS {
+            assert!(cfg.is_excluded_canonical_rel(".GIT/config"));
+        } else {
+            assert!(!cfg.is_excluded_canonical_rel(".GIT/config"));
+            assert!(cfg.is_excluded_canonical_rel(".git/config"));
+        }
+
+        // 路径级：经**真实校验入口**（resolve_relative）走一遍同样的语义。
+        let root = tmpdir("case-literal");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/secret.md"), "s").unwrap();
+        std::fs::create_dir_all(root.join(".GIT")).unwrap();
+        std::fs::write(root.join(".GIT/secret.md"), "s").unwrap();
+        let lib = Library::from_path(&root).unwrap();
+        assert!(
+            lib.resolve_relative(".git/secret.md").is_err(),
+            "真正的 `.git` 必须被拒绝"
+        );
+        if flymd_mcp::config::CASE_INSENSITIVE_FS {
+            assert!(lib.resolve_relative(".GIT/secret.md").is_err());
+        } else {
+            assert!(
+                lib.resolve_relative(".GIT/secret.md").is_ok(),
+                "Linux 上 `.GIT` 与 `.git` 是不同目录，字面语义下不该被误判为排除"
+            );
+        }
+    }
+
+    /// 平台判定常量在当前平台返回预期值。
+    ///
+    /// ⚠️ 这条钉死的是**平台判定的方向**：写成永真表达式
+    /// （如 `cfg!(unix) || ...`）会让所有平台都开启折叠；
+    /// 写成 `cfg!(target_os = "darwin")`（macOS 的 `target_os` 是 `macos`）
+    /// 会让折叠永远不生效。
+    #[test]
+    fn 平台判定在当前平台符合预期() {
+        let ci = flymd_mcp::config::CASE_INSENSITIVE_FS;
+        if cfg!(target_os = "linux") {
+            assert!(!ci, "Linux 文件系统大小写敏感，不应开启折叠");
+        } else if cfg!(windows) || cfg!(target_os = "macos") {
+            assert!(ci, "Windows/macOS 文件系统大小写不敏感，应开启折叠");
+        } else {
+            panic!("未知平台的大小写语义未定义");
+        }
+    }
+
     #[test]
     fn 索引收集笔记并跳过忽略目录() {
         let root = tmpdir("index");
@@ -562,6 +719,53 @@ mod tests {
                 "指向库外的符号链接必须被拒绝"
             );
         }
+    }
+
+    /// 排除目录**经库内符号链接**不得可读。
+    ///
+    /// `notes/link -> ../.git`：请求路径 `notes/link/config` 表面上不匹配任何
+    /// 排除规则，但它规范化后的真实目标是 `<库根>/.git/config`——
+    /// 判定必须基于**规范化后**的路径，否则排除边界形同虚设。
+    #[test]
+    #[cfg(unix)]
+    fn 排除目录经符号链接不可读() {
+        let root = tmpdir("symlink-excl-read");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("notes/link")).unwrap();
+
+        let lib = Library::from_path(&root).unwrap();
+        let err = lib
+            .resolve_relative("notes/link/config")
+            .expect_err("经符号链接读排除目录必须被拒绝");
+        assert!(err.contains("被排除"), "错误信息应说明被排除，实际: {err}");
+        assert!(
+            lib.read_note("notes/link/config").is_err(),
+            "read_note 也必须拒绝经符号链接的排除目录"
+        );
+    }
+
+    /// 排除目录**经库内符号链接**不得可写。
+    ///
+    /// 否则 AI 能往 `<库根>/.git/` 里落盘（写入侧比读取侧更严重）。
+    #[test]
+    #[cfg(unix)]
+    fn 排除目录经符号链接不可写() {
+        let root = tmpdir("symlink-excl-write");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("notes/link")).unwrap();
+
+        let lib = Library::from_path(&root).unwrap();
+        let err = lib
+            .resolve_write_path("notes/link/pwned.txt")
+            .expect_err("经符号链接写排除目录必须被拒绝");
+        assert!(err.contains("被排除"), "错误信息应说明被排除，实际: {err}");
+        assert!(
+            !root.join(".git/pwned.txt").exists(),
+            "不得在排除目录里落盘"
+        );
     }
 
     #[test]

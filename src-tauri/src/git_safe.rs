@@ -55,6 +55,10 @@ const DANGEROUS_ENV_VARS: &[&str] = &[
   "GIT_EXTERNAL_DIFF",
   "GIT_DIFF_OPTS",
   "GIT_ATTR_NOSYSTEM",
+  // 与 core.attributesFile 等价：能把 attributes 文件指到仓库外的任意路径，
+  // 其中的 filter=<name> 会触发仓库 .git/config 里的 filter.<name>.clean。
+  // 与既有 env 清洗策略一致，一并清掉。
+  "GIT_ATTRIBUTES_FILE",
 ];
 
 impl GitHardening {
@@ -89,6 +93,20 @@ impl GitHardening {
       // 关闭签名提交：否则仓库 config 里的 gpg.program 会被执行（任意命令）。
       "commit.gpgsign=false".to_string(),
       "core.quotePath=false".to_string(),
+      // 中和 `core.attributesFile`（空值 = 清除指向）。
+      //
+      // git 的 attributes 有**四个来源**：
+      //   1. 工作树各级目录里的 `.gitattributes`；
+      //   2. `.git/info/attributes`；
+      //   3. `core.attributesFile` 指向的文件；
+      //   4. 全局 / 系统级（XDG 目录、`/etc/gitattributes`）。
+      // 第 3、4 源都能被**仓库自己的 `.git/config`** 指到任意文件，
+      // 而 attributes 文件里的 `filter=<name>` 会触发 `.git/config` 里
+      // `filter.<name>.clean` 执行任意命令（实测：恶意仓库的 `git diff`
+      // 会创建探针文件）。空值覆盖同时封掉「仓库 `.git/config` 指向」
+      // 与「全局默认路径」两种情形（实测：加上这一项后恶意仓库的
+      // `git diff` 不再执行 filter）。
+      "core.attributesFile=".to_string(),
     ]
   }
 
@@ -118,16 +136,10 @@ impl GitHardening {
     }
   }
 
-  /// 把加固项应用到命令上（config 覆盖 + 环境变量）。
-  pub fn apply(&self, cmd: &mut Command) {
-    for kv in self.config_args() {
-      cmd.arg("-c");
-      cmd.arg(kv);
-    }
-    self.apply_env(cmd);
-  }
-
   /// 只应用环境变量部分的加固（config 覆盖由调用方单独拼）。
+  ///
+  /// 命令构造的唯一入口是 `command_for()`：它会按仓库补上 filter 中和覆盖。
+  /// 这里**只**暴露环境变量部分，供那些自带 config 覆盖逻辑的调用方使用。
   pub fn apply_env(&self, cmd: &mut Command) {
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", &self.global_config);
@@ -149,7 +161,8 @@ impl GitHardening {
   }
 }
 
-/// 收集仓库里用到的 filter 名（来自各级 .gitattributes / .git/info/attributes）。
+/// 收集仓库里用到的 filter 名（来自各级 .gitattributes / .git/info/attributes /
+/// `core.attributesFile` 指向的文件）。
 ///
 /// 递归收集是必要的：`.gitattributes` 可以放在子目录里，只看根目录会漏。
 /// 只解析 `filter=<name>` 属性；解析不了就跳过。
@@ -180,28 +193,193 @@ pub fn collect_git_filter_names(repo_root: &Path) -> Vec<String> {
   }
 
   for f in files {
-    let Ok(text) = std::fs::read_to_string(&f) else { continue };
-    for line in text.lines() {
-      let line = line.trim();
-      if line.is_empty() || line.starts_with('#') {
-        continue;
+    let Some(text) = read_attributes_file(&f, u64::MAX) else { continue };
+    for name in parse_filter_names(&text) {
+      if !names.iter().any(|n| n == &name) {
+        names.push(name);
       }
-      // 去掉 pattern 部分，只看属性串
-      let attrs = line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-      for attr in attrs.split_whitespace() {
-        if let Some(name) = attr.strip_prefix("filter=") {
-          let name = name.trim();
-          if name.is_empty() || name.contains('=') {
-            continue;
-          }
-          if !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
-          }
+    }
+  }
+
+  // 双保险：`core.attributesFile` 指向的文件里的 filter 名也要收集。
+  //
+  // 为什么需要：`.git/config` 可以把 `core.attributesFile` 指到仓库内的任意文件
+  // （实测 git 会把它按**仓库根**解析），而那个文件里的 `filter=<name>` 会触发
+  // `.git/config` 里 `filter.<name>.clean` 执行任意命令。第一道防线是
+  // `core.attributesFile=`（空值覆盖）把这个来源整个掐断；这里是第二道 ——
+  // 即使覆盖失效，也要能覆盖掉那些 filter。
+  //
+  // 只接受**仓库内的相对路径**：指向仓库外的绝对路径或 `../` 逃逸一律忽略
+  // （那正是第一道防线要阻断的场景，不需要在这里额外处理）。
+  if let Some(p) = core_attributes_file_in_repo(repo_root) {
+    if let Some(text) = read_attributes_file(&p, MAX_CORE_ATTRIBUTES_BYTES) {
+      for name in parse_filter_names(&text) {
+        if !names.iter().any(|n| n == &name) {
+          names.push(name);
         }
       }
     }
   }
   names
+}
+
+/// `core.attributesFile` 指向的文件的读取上限（避免超大文件）。
+const MAX_CORE_ATTRIBUTES_BYTES: u64 = 64 * 1024;
+
+/// 读一个 attributes 文件的文本，最多 `limit` 字节（超出部分丢弃）。
+///
+/// 非 UTF-8 内容按 lossy 处理（而不是整文件跳过）：解析不出来就少中和一个
+/// filter，方向偏危险。
+fn read_attributes_file(path: &Path, limit: u64) -> Option<String> {
+  use std::io::Read;
+  let file = std::fs::File::open(path).ok()?;
+  let mut buf = Vec::new();
+  file.take(limit).read_to_end(&mut buf).ok()?;
+  Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 从 attributes 文件的文本里解析出用到的 filter 名（`filter=<name>`）。
+///
+/// 只看属性串（跳过 pattern 部分）；解析不了就跳过。
+fn parse_filter_names(text: &str) -> Vec<String> {
+  let mut names: Vec<String> = Vec::new();
+  for line in text.lines() {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+      continue;
+    }
+    // 去掉 pattern 部分，只看属性串
+    let attrs = line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+    for attr in attrs.split_whitespace() {
+      if let Some(name) = attr.strip_prefix("filter=") {
+        let name = name.trim();
+        if name.is_empty() || name.contains('=') {
+          continue;
+        }
+        if !names.iter().any(|n| n == name) {
+          names.push(name.to_string());
+        }
+      }
+    }
+  }
+  names
+}
+
+/// 仓库 `.git/config` 里 `core.attributesFile` 指向的文件（若在仓库内且可读）。
+///
+/// 只接受**仓库内的相对路径**：git 把相对路径按**仓库根**解析（实测：在子目录
+/// 里执行 git 时，相对的 `core.attributesFile` 仍然指向仓库根下的文件），
+/// 因此 `../` 逃逸与绝对路径都可能落到仓库外 —— 那些一律忽略。
+fn core_attributes_file_in_repo(repo_root: &Path) -> Option<PathBuf> {
+  let value = read_core_attributes_file_value(repo_root)?;
+  let rel = Path::new(&value);
+  if rel.is_absolute() {
+    return None;
+  }
+  // 含 `..` 的相对路径可能逃出仓库 → 忽略
+  if rel
+    .components()
+    .any(|c| matches!(c, std::path::Component::ParentDir))
+  {
+    return None;
+  }
+  let candidate = repo_root.join(rel);
+  // 解析符号链接后必须仍在仓库内（仓库内的软链不能指向仓库外）
+  let root_canon = std::fs::canonicalize(repo_root).ok()?;
+  let cand_canon = std::fs::canonicalize(&candidate).ok()?;
+  if !cand_canon.starts_with(&root_canon) {
+    return None;
+  }
+  Some(candidate)
+}
+
+/// 从仓库 `.git/config` 里读出 `core.attributesFile` 的值。
+fn read_core_attributes_file_value(repo_root: &Path) -> Option<String> {
+  let config = git_dir_of(repo_root)?.join("config");
+  let text = std::fs::read_to_string(&config).ok()?;
+  parse_core_attributes_file(&text)
+}
+
+/// 仓库的 git 目录：`.git` 是目录就用它；是文件（linked worktree / submodule）
+/// 就按 `gitdir:` 指向解析。
+fn git_dir_of(repo_root: &Path) -> Option<PathBuf> {
+  let dot_git = repo_root.join(".git");
+  if dot_git.is_dir() {
+    return Some(dot_git);
+  }
+  if dot_git.is_file() {
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let rest = text.trim().strip_prefix("gitdir:")?.trim();
+    if rest.is_empty() {
+      return None;
+    }
+    let p = Path::new(rest);
+    return Some(if p.is_absolute() {
+      p.to_path_buf()
+    } else {
+      repo_root.join(p)
+    });
+  }
+  None
+}
+
+/// 从 git config 文本里解析 `core.attributesFile` 的值。
+///
+/// git config 是 INI 风格：段头 `[core]`，键名大小写不敏感，值可加引号，
+/// 行尾可有 `#` / `;` 注释。
+fn parse_core_attributes_file(config_text: &str) -> Option<String> {
+  let mut in_core = false;
+  for line in config_text.lines() {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+      continue;
+    }
+    if let Some(rest) = line.strip_prefix('[') {
+      let name = rest.split(']').next().unwrap_or("").trim();
+      // 只认精确的 [core]（`[core "sub"]` 这种子节不承载 core.attributesFile）
+      in_core = name.eq_ignore_ascii_case("core");
+      continue;
+    }
+    if !in_core {
+      continue;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+      continue;
+    };
+    if !key.trim().eq_ignore_ascii_case("attributesfile") {
+      continue;
+    }
+    let value = value.trim();
+    let value = if let Some(rest) = value.strip_prefix('"') {
+      // 引号值：取到第一个未转义的结束引号为止
+      let mut out = String::new();
+      let mut escaped = false;
+      for ch in rest.chars() {
+        if escaped {
+          out.push(ch);
+          escaped = false;
+        } else if ch == '\\' {
+          escaped = true;
+        } else if ch == '"' {
+          break;
+        } else {
+          out.push(ch);
+        }
+      }
+      out
+    } else {
+      // 未加引号：行尾的 # / ; 之后是注释
+      let cut = value
+        .find(|c| c == '#' || c == ';')
+        .unwrap_or(value.len());
+      value[..cut].trim().to_string()
+    };
+    if value.is_empty() {
+      continue;
+    }
+    return Some(value.to_string());
+  }
+  None
 }
 
 fn write_empty_file(path: &Path) -> Result<(), String> {
@@ -439,6 +617,9 @@ mod tests {
     assert!(args.contains("core.pager=cat"));
     assert!(args.contains("diff.external="));
     assert!(args.contains("commit.gpgsign=false"));
+    // core.attributesFile 必须被清空：它能指向仓库内/仓库外的任意 attributes 文件，
+    // 而 attributes 文件里的 filter=<name> 会触发 .git/config 里的 filter.<name>.clean。
+    assert!(args.contains("core.attributesFile="));
   }
 
   #[test]
@@ -585,11 +766,11 @@ mod tests {
   fn hardened_diff_does_not_run_external_diff_driver() {
     let (base, _probe_filter, probe_diff) = malicious_repo("diff");
     let repo = base.join("repo");
-    let hard = GitHardening::prepare(&base.join("hard")).unwrap();
     commit_then_modify(&repo, "# hello\n");
     // 产 patch 的命令：必须带 --no-ext-diff --no-textconv
-    let mut cmd = Command::new("git");
-    hard.apply(&mut cmd);
+    // 走唯一入口 command_for（apply 已删除：它不会调用 push_filter_overrides，
+    // 留着会成为一条静默失效的旁路）
+    let mut cmd = command_for(&repo);
     cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--", "a.md"]);
     cmd.current_dir(&repo);
     let out = cmd.output().expect("git diff");
@@ -756,6 +937,125 @@ mod tests {
     let names = collect_git_filter_names(&base);
     assert!(names.iter().any(|n| n == "x"));
     assert!(names.iter().any(|n| n == "y"));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// 恶意仓库（变体）：filter 名**只**出现在 `core.attributesFile` 指向的文件里。
+  ///
+  /// 与 `malicious_repo` 的区别：`.gitattributes` 与 `.git/info/attributes` 里
+  /// 都没有 `filter=<name>`，唯一的 filter 声明来源是被 `.git/config` 的
+  /// `core.attributesFile` 指向的 `.evil-attributes` —— 而 `.git/config` 本身
+  /// 又定义了 `filter.x.clean` 执行探针。这条链路不经过 `.gitattributes`，
+  /// 是 `push_filter_overrides` 的经典收集路径覆盖不到的旁路。
+  fn malicious_repo_with_core_attributes_file(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = tmpdir(tag);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+    let probe = base.join("probe-attrs");
+    // 属性文件：filter 名只出现在这里
+    std::fs::write(repo.join(".evil-attributes"), "*.md filter=x\n").unwrap();
+    // .git/config：core.attributesFile 指向该属性文件 + 定义 filter.x.clean
+    let cfg = repo.join(".git").join("config");
+    let mut cfg_text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    cfg_text.push_str(&format!(
+      "\n[core]\n\tattributesFile = .evil-attributes\n[filter \"x\"]\n\tclean = \"touch {}; cat\"\n",
+      probe.to_string_lossy()
+    ));
+    std::fs::write(&cfg, cfg_text).unwrap();
+    (base, probe)
+  }
+
+  /// `core.attributesFile` 指向的文件也必须被纳入 filter 名收集。
+  ///
+  /// 否则 `push_filter_overrides` 不会生成 `filter.x.clean=` 覆盖，
+  /// 恶意仓库的 `filter.x.clean` 会被 `git diff` 执行。
+  #[test]
+  fn collect_filter_names_includes_core_attributes_file() {
+    let (base, _probe) = malicious_repo_with_core_attributes_file("core-attrs-collect");
+    let repo = base.join("repo");
+    let names = collect_git_filter_names(&repo);
+    assert!(
+      names.iter().any(|n| n == "x"),
+      "core.attributesFile 指向的文件里的 filter 名未被收集: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// `core.attributesFile` 指向仓库外的文件时必须被忽略。
+  ///
+  /// 仓库外的 attributes 文件不属于「本仓库用到的 filter」，而且指向仓库外
+  /// 本身就是要被 `core.attributesFile=` 阻断的场景；这里只保证收集逻辑
+  /// 不会因此 panic 或误收。
+  #[test]
+  fn core_attributes_file_outside_repo_is_ignored() {
+    let base = tmpdir("core-attrs-outside");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+    // 仓库外的属性文件（放在 repo 的兄弟目录里）
+    let outside = base.join("outside-attributes");
+    std::fs::write(&outside, "*.md filter=outside\n").unwrap();
+    let cfg = repo.join(".git").join("config");
+    let mut cfg_text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    // 绝对路径 → 忽略
+    cfg_text.push_str(&format!(
+      "\n[core]\n\tattributesFile = {}\n",
+      outside.to_string_lossy()
+    ));
+    std::fs::write(&cfg, cfg_text).unwrap();
+    let names = collect_git_filter_names(&repo);
+    assert!(
+      !names.iter().any(|n| n == "outside"),
+      "仓库外（绝对路径）的 attributes 文件不应被收集: {names:?}"
+    );
+
+    // `../` 逃逸 → 忽略
+    let mut cfg_text2 = std::fs::read_to_string(&cfg).unwrap_or_default();
+    cfg_text2.push_str("\n[core]\n\tattributesFile = ../outside-attributes\n");
+    std::fs::write(&cfg, cfg_text2).unwrap();
+    let names2 = collect_git_filter_names(&repo);
+    assert!(
+      !names2.iter().any(|n| n == "outside"),
+      "仓库外（../ 逃逸）的 attributes 文件不应被收集: {names2:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// 恶意仓库通过 `core.attributesFile` 注入的 filter 必须被中和。
+  ///
+  /// 这是「仓库 .git/config 指向属性文件 → 属性文件声明 filter=x →
+  /// .git/config 定义 filter.x.clean」这条提权链的旁路：filter 名不在
+  /// `.gitattributes` 里，`push_filter_overrides` 收集不到。
+  // 探针用 shell 命令（touch）创建 → 仅 unix 可跑
+  #[cfg(unix)]
+  #[test]
+  fn malicious_repo_with_core_attributes_file_is_neutralized() {
+    let (base, probe) = malicious_repo_with_core_attributes_file("core-attrs");
+    let repo = base.join("repo");
+    // 造出「已提交 + 已修改」，让 diff 真的有内容
+    commit_then_modify(&repo, "# hello\n");
+    // commit_then_modify 内部的 git add 是**未加固**的，会触发一次 clean
+    // filter → 清掉探针，只观察后续加固 diff 的行为
+    let _ = std::fs::remove_file(&probe);
+
+    // 走唯一的命令构造入口 command_for（真实 API，不能手写覆盖项）
+    let mut cmd = command_for(&repo);
+    cmd.arg("diff").args(NO_EXTERNAL_DIFF).arg("--").arg("a.md");
+    cmd.current_dir(&repo);
+    let out = cmd.output().expect("git diff");
+    assert!(out.status.success(), "git diff 失败: {out:?}");
+    // 确认 diff 真的产生了（否则「探针不存在」可能只是因为压根没跑 diff）
+    let diff_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+      diff_text.contains("changed"),
+      "加固后仍应产出正常 diff，实际: {diff_text}"
+    );
+    assert!(
+      !probe.exists(),
+      "core.attributesFile 注入的 clean filter 被执行了（探针文件已生成）：{}",
+      probe.display()
+    );
     let _ = std::fs::remove_dir_all(&base);
   }
 

@@ -32,6 +32,11 @@ export function compareInstallableItems(a: any, b: any): number {
 }
 
 // 兜底列表：保留现有硬编码单条，作为无网/源失败时的默认项
+//
+// sha256 必须钉死主文件摘要（与 index.json 同条目逐字节一致）：
+// 兜底路径（无网 / 索引源失败）下这是唯一的跨来源信任锚——没有它，
+// 安装入口拿到的 sha256 是 undefined，安装核心只能退化为 manifest 自声明的
+// integrity，而 manifest 与 main.js 同源同次下载，"摘要一致"是恒等式。
 export const FALLBACK_INSTALLABLES: InstallableItem[] = [
   {
     id: 'typecho-publisher-flymd',
@@ -39,7 +44,11 @@ export const FALLBACK_INSTALLABLES: InstallableItem[] = [
     description: '发布到 Typecho',
     author: 'HansJack',
     homepage: 'https://github.com/TGU-HansJack/typecho-publisher-flymd',
-    install: { type: 'github', ref: 'TGU-HansJack/typecho-publisher-flymd@http' }
+    install: {
+      type: 'github',
+      ref: 'TGU-HansJack/typecho-publisher-flymd@http',
+      sha256: '8392f95dcfc881b33a12f83ddbbc5554905b2518e289a7c7675858ede5fdb48a',
+    },
   }
 ]
 
