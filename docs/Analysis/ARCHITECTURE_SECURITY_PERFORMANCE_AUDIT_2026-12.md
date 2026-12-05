@@ -492,7 +492,7 @@ git status --short ; git diff --check
 |---|---|---|---|---|
 | S-1 git `core.attributesFile` filter 旁路 | P0 | ✅ 已修复 | `src-tauri/src/git_safe.rs`：`config_args` 增 `core.attributesFile=`；`collect_git_filter_names` 增该来源；删 `apply()` 收敛为 `command_for()` | PoC `git diff` 由 **TRIGGERED → BLOCKED**；未加固对照仍 TRIGGERED（区分力成立） |
 | S-2 MCP 排除目录符号链接绕过 | P0 | ✅ 已修复 | `mcp-server/src/config.rs` + `library.rs`：按 canonical 相对路径判定 | PoC `read_note`/`write_note` 经符号链接**均被拒**（错误含规范化路径）；`.git/pwned.txt` **未落盘**；正常文件仍可读 |
-| S-4 `FLYMD_STRICT_FS_SCOPE` 默认宽松 | P0 | ✅ 已修复 | `src-tauri/src/hardening.rs` + `main.rs`：默认严格 + 敏感目录清单 + 恢复时复检 | PoC：5 个敏感目录全拒、3 个祖先目录全拒、3 个正常库根（含 `Documents/Library/notes`、`.local/share/myapp`）**不误伤** |
+| S-4 渲染层可自选任意目录为库根 | P0 | ✅ 已修复（默认回调宽松） | `src-tauri/src/hardening.rs` + `main.rs`：**敏感目录拦截（两种模式都生效）** + 恢复时复检 + 可选严格模式 | PoC：5 个敏感目录全拒、3 个祖先目录全拒、3 个正常库根不误伤；用户真实库根 `/home/hoping/文档/.../笔记` 在默认模式下 `admit=Ok` |
 | S-3 预览保留 `<style>` 元素 | Medium | ✅ 已修复 | `src/core/sanitize.ts`：`FORBID_TAGS` 增 `style` | 11 条新用例；fail-first 7 条变红 |
 | S-5 插件安装无钉死摘要 | High | ✅ 已修复 | `src/extensions/{market,runtime,extensionsPanel}.ts` | 24 条新用例；fail-first 3 条变红 |
 | S-6 web 依赖 15 条公告 | High | 🟡 部分修复 | `web/server/package.json` + lockfile | **15 条 → 3 条**，critical 清零；剩余 3 条绑定 `@fastify/static@8` 的破坏性升级 |
@@ -556,3 +556,33 @@ git status --short ; git diff --check
 | CI job 与 Actions SHA 钉定 | 因 no-push 约束未经真实运行 |
 | GUI 性能基线 | 无 GUI 环境，协议已定、数据未采集 |
 | 插件进程级隔离 | 同 realm 残余，需独立工程（`docs/security/plugin-isolation-plan.md`） |
+
+
+---
+
+## 附录二：S-4 默认值回归与修复（2026-12-06）
+
+**现象**：整改批次把 `FLYMD_STRICT_FS_SCOPE` 默认从 `0` 翻转为 `1`（严格模式），
+导致存量用户启动后文件树空白。
+
+**根因**（启动日志实证）：
+```
+[fs-scope] 授权库根被拒：/home/hoping/文档/我的文档/笔记/obsidian/笔记
+（该目录未经原生对话框授权，不能作为库根；请先通过「选择库目录」选定）
+```
+存量用户的库根只存在前端 localStorage，**未写入 `library-root.json`**（旧宽松模式下
+前端直接调 `grant_fs_scope`，从不持久化到 Rust 侧）。默认严格后 `restore_authorized_root`
+无根可恢复，`authorized_roots` 为空 → 前端的 `grant_fs_scope` 被 `Unauthorized` 拒绝 →
+`library_root` state 未设置 → 所有文件读取命令失败 → 文件不显示。
+
+**修复**：`STRICT_FS_SCOPE_DEFAULT` 回调 `false`（默认宽松，兼容存量用户），
+但**保留敏感目录拦截**（`.ssh`/`.aws`/`.config`/`Library/Keychains` 等，两种模式都生效）——
+这才是 S-4 真正的 P0 防线：挡住「渲染层自选凭据目录拿到递归 fs scope」。
+严格模式降级为可选纵深防御（`FLYMD_STRICT_FS_SCOPE=1` 显式开启）。
+
+**验证**：`cargo test src-tauri` 107+15 全绿；临时探针用用户真实库根验证
+`strict_default=false`、`admit default = Ok(())`；敏感目录在 `strict=false/true` 下均被拒。
+
+**经验**：安全默认值翻转必须同时满足「存量状态可迁移」。当授权状态只存在于前端且
+无法在 Rust 侧恢复时，翻转默认值等于让所有存量用户开箱即坏——纵深防御不该以
+破坏兼容性为代价，除非有可靠的迁移路径。

@@ -58,7 +58,7 @@ SENSITIVE_HOME_DIR_SUBPATHS = [".local/share/keyrings", "Library/Keychains"]
   - 取舍裁定：**"升级不打断既有用户"仅对通过新校验的库根成立**；被剔除的少数（位于敏感目录下的）根由用户经新 UX 重选，changelog 明确说明。
   - 兼容性：与"正常用户不重选库"的承诺不冲突 —— 只有敏感目录下的根会被剔除。
 - 写入路径确认：roots JSON 仅由 `persist_authorized_root`（`main.rs:4526`，只被 `pick_library_root` 调用）写入，**渲染层不可直写**（渲染层只能调用 `grant_fs_scope`，而它不写盘）。
-- **回退开关**：`FLYMD_STRICT_FS_SCOPE=0` 显式设置即恢复旧行为（`flag_enabled` 空值 → 默认开，见 `hardening.rs:32`）。
+- **默认值（2026-12-06 回归修正）**：`FLYMD_STRICT_FS_SCOPE` 默认 `false`（宽松，兼容存量用户）。原计划翻转默认值为 `true` 导致存量用户文件树空白（库根只在 localStorage、未写入 `library-root.json`）。真正的 P0 防线是敏感目录拦截（两种模式都生效），严格模式降为可选（`FLYMD_STRICT_FS_SCOPE=1`）。
 
 **新根的授权流程（UX）**：
 1. 用户在「库设置」点选择目录 → 前端调 `pick_library_root`（Rust 弹原生对话框）→ Rust 侧 `register_authorized_root` + `allow_directory` 递归授权 + 持久化。

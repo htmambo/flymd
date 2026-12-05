@@ -4602,12 +4602,18 @@ fn grant_asset_scope(app: &tauri::AppHandle, canon: &std::path::Path) {
   }
 }
 
-/// 严格 fs scope 的默认值：**默认开启**（收紧）。
+/// 严格 fs scope 的默认值：**默认关闭**（兼容存量用户）。
 ///
-/// 旧默认 `false` 会让渲染层自选任意目录当库根并获得**递归** fs scope，
-/// 插件与宿主同 realm 时可直接读到 SSH 私钥 / AWS 凭据。
-/// 显式设置 `FLYMD_STRICT_FS_SCOPE=0` 可回退旧行为。
-const STRICT_FS_SCOPE_DEFAULT: bool = true;
+/// 为什么默认关闭：严格模式要求库根必须先在原生对话框登记过（`authorized_roots`），
+/// 但存量用户的库根只存在前端 localStorage、并未写入 `library-root.json`——
+/// 默认开启会让这些用户启动时 `grant_fs_scope` 被 `Unauthorized` 拒绝，
+/// 库根设不上，文件树整个空白（2026-12-06 实测回归）。
+///
+/// 真正的 P0 防线是**敏感目录拦截**（`sensitive_home_hit`，两种模式都生效）：
+/// 它挡住「渲染层自选 `$HOME/.ssh` / `.aws` / `.config` 等目录拿到递归 fs scope
+/// 读凭据」这条链。严格模式只是额外的纵深防御（连普通目录也必须原生对话框授权），
+/// 可用 `FLYMD_STRICT_FS_SCOPE=1` 显式开启。
+const STRICT_FS_SCOPE_DEFAULT: bool = false;
 
 /// 严格 fs scope 是否开启（读取 `FLYMD_STRICT_FS_SCOPE`，未设置时用默认值）。
 fn strict_fs_scope_enabled() -> bool {
@@ -4841,11 +4847,10 @@ async fn grant_fs_scope(path: String, app: tauri::AppHandle, state: State<'_, Ap
   if !p.is_absolute() { return Err("库根必须是绝对路径".into()); }
   if !p.is_dir() { return Err("库根不是有效目录".into()); }
   let canon = std::fs::canonicalize(&p).map_err(|e| format!("库根不可访问: {e}"))?;
-  // 只接受已授权集合里的库根：这是「渲染层不能自我授权」的关键闸门。
-  //
-  // FLYMD_STRICT_FS_SCOPE 未设置时**默认严格**（=1）：旧默认（=0）会让渲染层
-  // 自选任意目录并拿到递归 fs scope，直接读到 SSH 私钥 / AWS 凭据。
-  // 置 0 可显式回退旧行为。
+  // 严格模式（FLYMD_STRICT_FS_SCOPE=1）时，只接受已授权集合里的库根：
+  // 这是「渲染层不能自我授权」的纵深防御闸门。默认关闭以兼容存量用户
+  // （库根只在 localStorage、未写入 library-root.json）；真正的 P0 防线是
+  // 下方 admit_library_root 里的敏感目录拦截，两种模式都生效。
   let strict = strict_fs_scope_enabled();
   let authorized_roots = state
     .authorized_roots
@@ -7283,37 +7288,54 @@ mod security_hardening_tests {
   }
 
   #[test]
-  fn strict_mode_rejects_unauthorized_library_root_by_default() {
-    // 默认严格（flag 未设置 → 默认值 = 开）
+  fn default_is_compatible_with_existing_users() {
+    // 默认宽松（flag 未设置 → 默认值 = false）：存量用户的库根只在 localStorage，
+    // 不在 library-root.json，默认严格会让它们全部打不开（2026-12-06 实测回归）。
     assert!(
-      strict_fs_scope_enabled_with(None),
-      "FLYMD_STRICT_FS_SCOPE 未设置时必须默认严格"
+      !strict_fs_scope_enabled_with(None),
+      "FLYMD_STRICT_FS_SCOPE 未设置时必须默认宽松（兼容存量用户）"
     );
-    let (base, home) = fake_home("strict-default");
+    let (base, home) = fake_home("default-compat");
     let lib = home.join("notes");
     std::fs::create_dir_all(&lib).unwrap();
     let canon = std::fs::canonicalize(&lib).unwrap();
-    // 未在「已授权库根集合」中 → 严格模式下必须拒绝
-    let strict = strict_fs_scope_enabled_with(None);
-    let err = admit_library_root(&canon, &[], strict, Some(&home)).unwrap_err();
-    assert!(err.contains("未经原生对话框授权"), "未授权库根应被拒: {err}");
+    // 默认模式下，未登记的普通笔记目录必须被接受（否则文件树空白）
+    assert!(
+      admit_library_root(&canon, &[], strict_fs_scope_enabled_with(None), Some(&home)).is_ok(),
+      "默认模式下未登记的普通库根应被接受（兼容存量用户）"
+    );
     let _ = std::fs::remove_dir_all(&base);
   }
 
   #[test]
-  fn non_strict_mode_keeps_legacy_behavior() {
-    // 显式关闭严格模式 → 回退旧行为（渲染层指定的目录也接受）
-    assert!(!strict_fs_scope_enabled_with(Some("0")));
-    assert!(!strict_fs_scope_enabled_with(Some("false")));
-    let (base, home) = fake_home("non-strict");
+  fn explicit_strict_mode_rejects_unauthorized_library_root() {
+    // 显式开启严格模式（FLYMD_STRICT_FS_SCOPE=1）才要求原生对话框授权
+    assert!(strict_fs_scope_enabled_with(Some("1")));
+    let (base, home) = fake_home("explicit-strict");
     let lib = home.join("notes");
     std::fs::create_dir_all(&lib).unwrap();
     let canon = std::fs::canonicalize(&lib).unwrap();
-    let strict = strict_fs_scope_enabled_with(Some("0"));
-    assert!(
-      admit_library_root(&canon, &[], strict, Some(&home)).is_ok(),
-      "关闭严格模式后应保留旧行为（未授权目录也接受）"
-    );
+    let err = admit_library_root(&canon, &[], strict_fs_scope_enabled_with(Some("1")), Some(&home))
+      .unwrap_err();
+    assert!(err.contains("未经原生对话框授权"), "严格模式下未授权库根应被拒: {err}");
+    // 显式关闭也支持
+    assert!(!strict_fs_scope_enabled_with(Some("0")));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn sensitive_dirs_rejected_in_both_modes() {
+    // 真正的 P0 防线：敏感目录在宽松与严格两种模式下都必须拒绝。
+    let (base, home) = fake_home("sensitive-both-modes");
+    for name in [".ssh", ".config"] {
+      let dir = home.join(name);
+      std::fs::create_dir_all(&dir).unwrap();
+      let canon = std::fs::canonicalize(&dir).unwrap();
+      for strict in [false, true] {
+        let err = admit_library_root(&canon, &[canon.clone()], strict, Some(&home)).unwrap_err();
+        assert!(err.contains("敏感目录"), "$HOME/{name} 在 strict={strict} 下都应被拒: {err}");
+      }
+    }
     let _ = std::fs::remove_dir_all(&base);
   }
 

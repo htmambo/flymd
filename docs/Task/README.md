@@ -55,7 +55,7 @@ docs/Task/
 
 - ✅ [2026-12-05-security-performance-remediation.md](Archive/2026-12/2026-12-05-security-performance-remediation.md) — 安全与性能整改**实施**（2026-12-06，计划经外审 7 轮至 APPROVED 后全自动落地，完成 2026-12-06）
   - **来源**：`docs/Analysis/ARCHITECTURE_SECURITY_PERFORMANCE_AUDIT_2026-12.md`（2026-12-05 全仓审计）的闭环对照表见该报告附录
-  - **三条 P0 已复现并修复，PoC 复跑全部由 TRIGGERED 转为 BLOCKED**：① Git `core.attributesFile` filter 旁路 → `-c core.attributesFile=` 中和 + 该来源的 filter 名一并收集 + 删除并行的 `GitHardening::apply()` 命令构造路径；② MCP 排除目录被库内符号链接绕过（可读 `.git/config`、可写入 `.git/`）→ 改按 canonical 相对路径判定；③ `FLYMD_STRICT_FS_SCOPE` 默认宽松 → 默认严格 + 敏感目录清单（单段 9 项 / 多段 2 项）+ 恢复时逐条复检，防止旧宽松模式下持久化的目录在升级后复活该 P0
+  - **三条 P0 已复现并修复，PoC 复跑全部由 TRIGGERED 转为 BLOCKED**：① Git `core.attributesFile` filter 旁路 → `-c core.attributesFile=` 中和 + 该来源的 filter 名一并收集 + 删除并行的 `GitHardening::apply()` 命令构造路径；② MCP 排除目录被库内符号链接绕过（可读 `.git/config`、可写入 `.git/`）→ 改按 canonical 相对路径判定；③ 渲染层自选库根读凭据 → 敏感目录清单（单段 9 项 / 多段 2 项，两种模式都生效）+ 恢复时逐条复检；严格模式作为可选纵深防御（`FLYMD_STRICT_FS_SCOPE=1`，默认关闭以兼容存量用户）
   - **P1**：预览消毒禁 `<style>` 元素（文档级 CSS 注入面）；插件安装强制钉死摘要（兜底条目补摘要、手填远端 URL 需 `#sha256=`，本地安装豁免）；web 生产依赖公告 **15 → 3**（critical 清零）；CI 补齐 src-tauri / web-server / OSserver 三套测试 + 依赖审计 + 新增 Windows 路径语义 job，32 处 Actions 钉 commit SHA，修正 Android 发布条件与权限
   - **性能**：性能断言从宽达 60s 的"永远绿"改为基线×3（基线入库 `src/perf/baseline.json`），劣化后四条门禁全红；新增 `docs/perf/benchmark-protocol.md` 定义 GUI 基准协议
   - **P2**：AI provider 与通知出站统一走 `safeFetch`（IP 锁定 + 逐跳复验）；AI 缓存键补全影响输出的参数；`api_call_logs` 增加 30 天/10 万行保留；协作口令改 scrypt + per-room 盐，广播加 4MB 背压（1013 断开）
