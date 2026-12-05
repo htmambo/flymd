@@ -97,6 +97,21 @@ const FORBIDDEN_RECURSIVE_PERMISSIONS = [
   'fs:allow-download-write-recursive',
 ]
 
+// 递归临时目录授权($TEMP/** 这类):本轮**只提示不失败**。
+//
+// 理由:静态 scope 里必须留 $TEMP/**,否则运行时写临时文件(原子写 .tmp、
+// 导出中间产物)会失败;真正收紧到 $TEMP/flymd/** 需要 Rust 侧的临时文件
+// 路径也一并落到 flymd 子目录,属于独立的一轮改动。
+//
+// 因此这里输出 warning 级提示,记录为待跟进项,不影响本轮门禁的通过与否。
+const RECURSIVE_TEMP_PATTERNS = [
+  { re: /^\$TEMP[\\/]\*\*$/i, label: '"$TEMP/**"（整棵临时目录）' },
+]
+
+function isRecursiveTemp(p) {
+  return RECURSIVE_TEMP_PATTERNS.find((w) => w.re.test(p))
+}
+
 let conf
 try {
   conf = JSON.parse(readFileSync(confPath, 'utf8'))
@@ -108,6 +123,8 @@ const security = conf?.app?.security
 if (!security) fail('tauri.conf.json 缺少 app.security')
 
 const violations = []
+// warning 收集:scope 路径 → 使用它的权限集合（同一路径只提示一次）
+const warnings = new Map()
 
 // ---- 0. 收集所有需要检查的 capability 来源 ----
 // 本仓库当前**没有** src-tauri/capabilities/ 目录（授权内联在 tauri.conf.json），
@@ -154,6 +171,14 @@ for (const source of capabilitySources) {
           violations.push(
             `${source.label} capability "${cap.identifier || '(未命名)'}": ${entry.identifier} 的 scope 含通配 ${w.label}（${p}）`,
           )
+          continue
+        }
+        // 递归临时目录 → warning（不失败，见 RECURSIVE_TEMP_PATTERNS 注释）
+        const t = isRecursiveTemp(p)
+        if (t) {
+          const key = `${p}`
+          if (!warnings.has(key)) warnings.set(key, new Set())
+          warnings.get(key).add(entry.identifier)
         }
       }
     }
@@ -188,6 +213,17 @@ for (const source of capabilitySources) {
         }
       }
     }
+  }
+}
+
+if (warnings.size > 0) {
+  console.warn('[check-tauri-scope] WARN: 检测到可收紧的能力面（不影响本轮门禁）:')
+  for (const [p, perms] of warnings) {
+    const t = isRecursiveTemp(p)
+    console.warn(
+      `  - scope 含递归临时目录 ${t.label}（${p}），被 ${perms.size} 个 fs 权限引用——`
+      + '建议后续收紧为 $TEMP/flymd/**（需 Rust 侧临时文件路径一并落到 flymd 子目录）',
+    )
   }
 }
 

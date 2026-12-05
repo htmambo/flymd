@@ -4503,7 +4503,27 @@ const AUTHORIZED_ROOTS_MAX: usize = 16;
 /// 库目录就读写不了了。
 fn restore_authorized_root(app: &tauri::AppHandle, state: &AppState) {
   let Some(file) = library_root_state_file(app) else { return };
-  let Ok(text) = std::fs::read_to_string(&file) else { return };
+  restore_authorized_root_from_file(&file, state, user_home_dir().as_deref());
+}
+
+/// 从持久化记录恢复「用户曾用原生对话框选过的库根」（可单测的纯逻辑版本）。
+///
+/// **恢复时必须重新校验**：旧宽松模式下渲染层可以自授权任意目录，并被持久化进
+/// `library-root.json`。若无差别兑现，P0 会以「陈旧配置」形态复活——
+/// 存量 roots JSON 里可能已经有 `$HOME/.ssh`。
+///
+/// 因此每条持久化路径都要用与运行时**同一套**校验器复检：
+/// `is_implausible_library_root`（磁盘根 / home / 临时目录根）+ 敏感凭据目录规则。
+/// 复检失败的条目**丢弃**并写 `write_startup_log`（记录路径与原因），不进入授权集合。
+///
+/// 取舍：「升级不打断既有用户」只对**通过复检**的库根成立；
+/// 位于敏感目录下的少数根需要用户经新 UX 重选。
+fn restore_authorized_root_from_file(
+  file: &std::path::Path,
+  state: &AppState,
+  home: Option<&std::path::Path>,
+) {
+  let Ok(text) = std::fs::read_to_string(file) else { return };
   let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
   let Some(list) = v.get("roots").and_then(|x| x.as_array()) else { return };
   let mut restored: Vec<std::path::PathBuf> = Vec::new();
@@ -4511,6 +4531,16 @@ fn restore_authorized_root(app: &tauri::AppHandle, state: &AppState) {
     let Some(p) = item.as_str() else { continue };
     let Ok(canon) = std::fs::canonicalize(p) else { continue };
     if !canon.is_dir() { continue; }
+    // 复检：与运行时同一套校验器（不合理根 + 敏感凭据目录）。
+    // 授权集合本身在恢复时就是「已授权」，因此这里不重复检查 strict 授权闸门。
+    if let Err(rej) = evaluate_library_root(&canon, home, true, false) {
+      let reason = library_root_rejection_message(&rej);
+      write_startup_log(&format!(
+        "[fs-scope] 恢复库根被剔除：{}（{reason}）",
+        canon.to_string_lossy()
+      ));
+      continue;
+    }
     restored.push(canon);
   }
   if let Ok(mut roots) = state.authorized_roots.lock() {
@@ -4572,20 +4602,82 @@ fn grant_asset_scope(app: &tauri::AppHandle, canon: &std::path::Path) {
   }
 }
 
+/// 严格 fs scope 的默认值：**默认开启**（收紧）。
+///
+/// 旧默认 `false` 会让渲染层自选任意目录当库根并获得**递归** fs scope，
+/// 插件与宿主同 realm 时可直接读到 SSH 私钥 / AWS 凭据。
+/// 显式设置 `FLYMD_STRICT_FS_SCOPE=0` 可回退旧行为。
+const STRICT_FS_SCOPE_DEFAULT: bool = true;
+
+/// 严格 fs scope 是否开启（读取 `FLYMD_STRICT_FS_SCOPE`，未设置时用默认值）。
+fn strict_fs_scope_enabled() -> bool {
+  strict_fs_scope_enabled_with(std::env::var(hardening::FLAG_STRICT_FS_SCOPE).ok().as_deref())
+}
+
+/// 同上，但接受**已读出的**环境变量值（便于单测覆盖「显式关闭」这条分支，
+/// 避免测试改进程环境变量带来的并发串扰）。
+fn strict_fs_scope_enabled_with(raw: Option<&str>) -> bool {
+  hardening::parse_flag_value(raw, STRICT_FS_SCOPE_DEFAULT)
+}
+
+/// 用户 home 目录（canonical 形式）。
+///
+/// Linux/macOS 用 `$HOME`；Windows 上 `$HOME` 可能未设置（或被 git-bash 改写成
+/// MSYS 风格的 `/c/Users/...` 而无法 canonicalize），回退 `%USERPROFILE%`。
+/// 两个来源都覆盖，敏感目录判定才不会在 Windows 上失效。
+fn user_home_dir() -> Option<std::path::PathBuf> {
+  for key in ["HOME", "USERPROFILE"] {
+    let Ok(raw) = std::env::var(key) else { continue };
+    if raw.trim().is_empty() {
+      continue;
+    }
+    // canonicalize 失败（如 MSYS 风格路径）→ 试下一个来源
+    if let Ok(canon) = std::fs::canonicalize(&raw) {
+      return Some(canon);
+    }
+  }
+  None
+}
+
+/// 库根是否落在受保护的凭据目录下（`$HOME` 下的敏感子路径）。
+///
+/// 返回命中的 `$HOME` 相对段序列（如 `[".ssh"]` / `["Library","Keychains"]`）。
+///
+/// 库根不在 `$HOME` 之下 → 不适用本规则（返回 `None`）。
+fn sensitive_home_hit(
+  canon: &std::path::Path,
+  home: Option<&std::path::Path>,
+) -> Option<Vec<String>> {
+  let home = home?;
+  let rel = hardening::relative_path_under(home, canon, hardening::CASE_INSENSITIVE_FS)?;
+  let segs = hardening::normalize_segments(&rel, hardening::CASE_INSENSITIVE_FS);
+  if segs.is_empty() {
+    return None;
+  }
+  if hardening::is_sensitive_home_path(&rel) {
+    Some(segs)
+  } else {
+    None
+  }
+}
+
 /// 明显不能作为「库根」的目录：文件系统根、用户 home、临时目录根。
 ///
 /// 这些目录当库根意味着「整个盘/整个 home 都是库」——
 /// 既不符合使用预期，也让任何基于库根的范围校验失去意义。
-fn is_implausible_library_root(canon: &std::path::Path) -> bool {
+///
+/// `home` 由调用方注入（`None` = 不做 home 比较），便于单测不依赖真实 `$HOME`。
+fn is_implausible_library_root(
+  canon: &std::path::Path,
+  home: Option<&std::path::Path>,
+) -> bool {
   // 文件系统根（"/" 或 "C:\\"）：没有父目录
   if canon.parent().is_none() {
     return true;
   }
-  if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-    if let Ok(home_canon) = std::fs::canonicalize(&home) {
-      if canon == home_canon {
-        return true;
-      }
+  if let Some(home) = home {
+    if canon == home {
+      return true;
     }
   }
   if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir()) {
@@ -4594,6 +4686,75 @@ fn is_implausible_library_root(canon: &std::path::Path) -> bool {
     }
   }
   false
+}
+
+/// 库根准入判定（对外文案版本）：`grant_fs_scope` / `pick_library_root` 共用。
+///
+/// `home` 由调用方注入，便于单测不依赖真实 `$HOME`。
+fn admit_library_root(
+  canon: &std::path::Path,
+  authorized_roots: &[std::path::PathBuf],
+  strict: bool,
+  home: Option<&std::path::Path>,
+) -> Result<(), String> {
+  let authorized = authorized_roots.iter().any(|r| r == canon);
+  evaluate_library_root(canon, home, authorized, strict)
+    .map_err(|rej| library_root_rejection_message(&rej))
+}
+
+/// 库根被拒绝的原因（用于错误文案与启动日志）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibraryRootRejection {
+  /// 文件系统根 / home 本身 / 临时目录根
+  Implausible,
+  /// 命中受保护的凭据目录规则（携带命中的绝对路径）
+  Sensitive(String),
+  /// 严格模式下未经原生对话框授权
+  Unauthorized,
+}
+
+/// 库根拒绝原因的对外文案。
+fn library_root_rejection_message(rej: &LibraryRootRejection) -> String {
+  match rej {
+    LibraryRootRejection::Implausible => {
+      "不能把整个磁盘 / 用户主目录 / 临时目录根作为库根，请选择更具体的目录".to_string()
+    }
+    LibraryRootRejection::Sensitive(path) => {
+      format!("不能把敏感目录作为库根：{path}（命中受保护的凭据目录规则）")
+    }
+    LibraryRootRejection::Unauthorized => {
+      "该目录未经原生对话框授权，不能作为库根；请先通过「选择库目录」选定".to_string()
+    }
+  }
+}
+
+/// 库根准入判定（纯逻辑，不依赖 Tauri runtime，便于单测）。
+///
+/// 依次检查：
+///   1. 明显不合理的库根（文件系统根 / home / 临时目录根）；
+///   2. 受保护的凭据目录（`$HOME/.ssh` 这类）——两种模式都拦；
+///   3. 严格模式下必须已在「已授权库根集合」中。
+fn evaluate_library_root(
+  canon: &std::path::Path,
+  home: Option<&std::path::Path>,
+  authorized: bool,
+  strict: bool,
+) -> Result<(), LibraryRootRejection> {
+  if is_implausible_library_root(canon, home) {
+    return Err(LibraryRootRejection::Implausible);
+  }
+  if let Some(segs) = sensitive_home_hit(canon, home) {
+    // 用平台原生分隔符拼出命中路径，便于用户看懂被拒的是哪个目录。
+    let mut shown = home.map(|h| h.to_path_buf()).unwrap_or_default();
+    for seg in &segs {
+      shown.push(seg);
+    }
+    return Err(LibraryRootRejection::Sensitive(shown.to_string_lossy().to_string()));
+  }
+  if strict && !authorized {
+    return Err(LibraryRootRejection::Unauthorized);
+  }
+  Ok(())
 }
 
 /// 原生选库命令：**在 Rust 内部**打开系统目录对话框。
@@ -4642,8 +4803,14 @@ async fn pick_library_root(
   if !raw.is_absolute() { return Err("所选目录不是绝对路径".into()); }
   let canon = std::fs::canonicalize(&raw).map_err(|e| format!("所选目录不可访问: {e}"))?;
   if !canon.is_dir() { return Err("所选目录不是有效目录".into()); }
-  if is_implausible_library_root(&canon) {
-    return Err("不能把整个磁盘 / 用户主目录 / 临时目录根作为库根，请选择更具体的目录".into());
+  // 原生对话框选出的目录同样要过库根校验（不合理根 / 受保护的凭据目录）。
+  if let Err(rej) = evaluate_library_root(&canon, user_home_dir().as_deref(), true, false) {
+    let reason = library_root_rejection_message(&rej);
+    write_startup_log(&format!(
+      "[fs-scope] 选库被拒：{}（{reason}）",
+      canon.to_string_lossy()
+    ));
+    return Err(reason);
   }
 
   register_authorized_root(&state, canon.clone());
@@ -4674,23 +4841,26 @@ async fn grant_fs_scope(path: String, app: tauri::AppHandle, state: State<'_, Ap
   if !p.is_absolute() { return Err("库根必须是绝对路径".into()); }
   if !p.is_dir() { return Err("库根不是有效目录".into()); }
   let canon = std::fs::canonicalize(&p).map_err(|e| format!("库根不可访问: {e}"))?;
-  // 明显不合理的库根一律拒绝（两种模式都拦）：文件系统根 / home / 临时目录根。
-  if is_implausible_library_root(&canon) {
-    return Err("不能把整个磁盘 / 用户主目录 / 临时目录根作为库根".into());
-  }
   // 只接受已授权集合里的库根：这是「渲染层不能自我授权」的关键闸门。
   //
-  // FLYMD_STRICT_FS_SCOPE=0（默认）时保留旧行为（渲染层指定的目录也接受），
-  // 避免升级即打断既有用户；置 1 后进入严格模式。
-  // ⚠️ 严格模式会让「升级前选过的库」失效，需要重新用原生对话框选一次。
-  let strict = hardening::flag_enabled(hardening::FLAG_STRICT_FS_SCOPE, false);
-  let authorized = state
+  // FLYMD_STRICT_FS_SCOPE 未设置时**默认严格**（=1）：旧默认（=0）会让渲染层
+  // 自选任意目录并拿到递归 fs scope，直接读到 SSH 私钥 / AWS 凭据。
+  // 置 0 可显式回退旧行为。
+  let strict = strict_fs_scope_enabled();
+  let authorized_roots = state
     .authorized_roots
     .lock()
-    .map(|roots| roots.iter().any(|r| *r == canon))
-    .unwrap_or(false);
-  if strict && !authorized {
-    return Err("该目录未经原生对话框授权，不能作为库根；请先通过「选择库目录」选定".into());
+    .map(|roots| roots.clone())
+    .unwrap_or_default();
+  // 库根校验：不合理根 / 受保护的凭据目录 / 严格模式下的授权闸门。
+  if let Err(reason) =
+    admit_library_root(&canon, &authorized_roots, strict, user_home_dir().as_deref())
+  {
+    write_startup_log(&format!(
+      "[fs-scope] 授权库根被拒：{}（{reason}）",
+      canon.to_string_lossy()
+    ));
+    return Err(reason);
   }
   // 插件 fs scope：运行时授予当前库根（递归），供 plugin-fs 的常规 API 使用。
   app.fs_scope().allow_directory(&canon, true).map_err(|e| format!("授予 fs scope 失败: {e}"))?;
@@ -7031,13 +7201,13 @@ mod security_hardening_tests {
   #[test]
   fn implausible_library_root_is_rejected() {
     // 文件系统根
-    assert!(is_implausible_library_root(std::path::Path::new("/")));
+    assert!(is_implausible_library_root(std::path::Path::new("/"), None));
     // 临时目录根
     let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-    assert!(is_implausible_library_root(&tmp));
+    assert!(is_implausible_library_root(&tmp, None));
     // 普通目录不应被拒
     let base = tmpdir("implausible");
-    assert!(!is_implausible_library_root(&base));
+    assert!(!is_implausible_library_root(&base, None));
     let _ = std::fs::remove_dir_all(&base);
   }
 
@@ -7096,5 +7266,159 @@ mod security_hardening_tests {
     assert!(validate_service_base("ftp://example.com", ENV_PRIVATE_ENDPOINT_HOSTS).is_err());
     // https → 允许
     assert!(validate_service_base("https://s3.example.com", ENV_PRIVATE_ENDPOINT_HOSTS).is_ok());
+  }
+
+  // ---------- S-4：严格 fs scope + 敏感目录拦截 ----------
+
+  /// 造一个「合成 home」，用于在不污染真实 `$HOME` 的前提下测试敏感目录规则。
+  ///
+  /// 返回 (临时根目录, canonical 化的合成 home)。
+  fn fake_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = tmpdir(tag);
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // canonical 化：/tmp 在部分平台是符号链接，与运行时比较用的 canonical home 一致。
+    let home = std::fs::canonicalize(&home).unwrap();
+    (base, home)
+  }
+
+  #[test]
+  fn strict_mode_rejects_unauthorized_library_root_by_default() {
+    // 默认严格（flag 未设置 → 默认值 = 开）
+    assert!(
+      strict_fs_scope_enabled_with(None),
+      "FLYMD_STRICT_FS_SCOPE 未设置时必须默认严格"
+    );
+    let (base, home) = fake_home("strict-default");
+    let lib = home.join("notes");
+    std::fs::create_dir_all(&lib).unwrap();
+    let canon = std::fs::canonicalize(&lib).unwrap();
+    // 未在「已授权库根集合」中 → 严格模式下必须拒绝
+    let strict = strict_fs_scope_enabled_with(None);
+    let err = admit_library_root(&canon, &[], strict, Some(&home)).unwrap_err();
+    assert!(err.contains("未经原生对话框授权"), "未授权库根应被拒: {err}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn non_strict_mode_keeps_legacy_behavior() {
+    // 显式关闭严格模式 → 回退旧行为（渲染层指定的目录也接受）
+    assert!(!strict_fs_scope_enabled_with(Some("0")));
+    assert!(!strict_fs_scope_enabled_with(Some("false")));
+    let (base, home) = fake_home("non-strict");
+    let lib = home.join("notes");
+    std::fs::create_dir_all(&lib).unwrap();
+    let canon = std::fs::canonicalize(&lib).unwrap();
+    let strict = strict_fs_scope_enabled_with(Some("0"));
+    assert!(
+      admit_library_root(&canon, &[], strict, Some(&home)).is_ok(),
+      "关闭严格模式后应保留旧行为（未授权目录也接受）"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn sensitive_home_directory_is_rejected() {
+    let (base, home) = fake_home("sensitive");
+    for name in [".ssh", ".config"] {
+      let dir = home.join(name);
+      std::fs::create_dir_all(&dir).unwrap();
+      let canon = std::fs::canonicalize(&dir).unwrap();
+      // 即使该路径已在「已授权集合」里（含被持久化过的陈旧配置），也必须拒绝
+      let err = admit_library_root(&canon, &[canon.clone()], true, Some(&home)).unwrap_err();
+      assert!(err.contains("敏感目录"), "$HOME/{name} 应被拒: {err}");
+      assert!(err.contains(name), "错误文案应指出命中的是哪个路径: {err}");
+    }
+    // 真实 $HOME 下的同名目录同样命中（环境里存在时才断言）
+    if let Some(real_home) = user_home_dir() {
+      let ssh = real_home.join(".ssh");
+      if ssh.exists() {
+        let canon = std::fs::canonicalize(&ssh).unwrap();
+        assert!(
+          admit_library_root(&canon, &[canon.clone()], true, Some(&real_home)).is_err(),
+          "真实 $HOME/.ssh 应被拒"
+        );
+      }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn authorized_root_is_still_accepted() {
+    let (base, home) = fake_home("authorized");
+    let lib = home.join("notes");
+    std::fs::create_dir_all(&lib).unwrap();
+    let canon = std::fs::canonicalize(&lib).unwrap();
+    // 已授权 + 严格 → 接受
+    assert!(
+      admit_library_root(&canon, &[canon.clone()], true, Some(&home)).is_ok(),
+      "已授权的库根应被接受"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn ordinary_library_root_under_home_is_not_blocked() {
+    // 翻转默认不打断所有默认用户：$HOME/Documents/notes 这类普通库根必须放行
+    let (base, home) = fake_home("ordinary");
+    let lib = home.join("Documents").join("notes");
+    std::fs::create_dir_all(&lib).unwrap();
+    let canon = std::fs::canonicalize(&lib).unwrap();
+    assert!(
+      admit_library_root(&canon, &[canon.clone()], true, Some(&home)).is_ok(),
+      "$HOME/Documents/notes 应被放行"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn restore_drops_sensitive_roots() {
+    // 陈旧配置复活路径：旧宽松模式下渲染层可自授权任意目录并被持久化。
+    // 恢复时必须用新校验器逐条复检，敏感根一律剔除。
+    let (base, home) = fake_home("restore");
+    let ssh = home.join(".ssh");
+    let config = home.join(".config");
+    let normal = home.join("notes");
+    for d in [&ssh, &config, &normal] {
+      std::fs::create_dir_all(d).unwrap();
+    }
+    let roots_file = base.join("library-root.json");
+    let payload = serde_json::json!({
+      "roots": [
+        ssh.to_string_lossy(),
+        config.to_string_lossy(),
+        normal.to_string_lossy(),
+      ]
+    });
+    std::fs::write(&roots_file, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+
+    let state = make_state(None, Vec::new());
+    restore_authorized_root_from_file(&roots_file, &state, Some(&home));
+
+    let ssh_canon = std::fs::canonicalize(&ssh).unwrap();
+    let config_canon = std::fs::canonicalize(&config).unwrap();
+    let normal_canon = std::fs::canonicalize(&normal).unwrap();
+    {
+      let roots = state.authorized_roots.lock().unwrap();
+      assert!(!roots.contains(&ssh_canon), "$HOME/.ssh 不应被恢复进授权集合");
+      assert!(
+        !roots.contains(&config_canon),
+        "$HOME/.config 不应被恢复进授权集合"
+      );
+      assert!(roots.contains(&normal_canon), "普通库根应被正常恢复");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn home_itself_is_rejected() {
+    // 既有行为保持：home 本身仍由 is_implausible_library_root 拒绝
+    let (base, home) = fake_home("home-itself");
+    let err = admit_library_root(&home, &[], true, Some(&home)).unwrap_err();
+    assert!(err.contains("主目录"), "home 本身应被拒: {err}");
+    // 文件系统根同样被拒
+    let err2 = admit_library_root(std::path::Path::new("/"), &[], true, Some(&home)).unwrap_err();
+    assert!(err2.contains("整个磁盘"), "文件系统根应被拒: {err2}");
+    let _ = std::fs::remove_dir_all(&base);
   }
 }

@@ -23,16 +23,16 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa  # v4
         # 不写 version：版本统一由 package.json 的 packageManager（pnpm@10.28.0）决定。
         # pnpm/action-setup@v4 新版会同时检查 action 的 version 输入与 packageManager，
         # 两者都写会直接报 "Multiple versions of pnpm specified" 而失败。
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           # Node 24：pdfjs-dist 6.3.x 使用 Promise.try（需 Node 23+），
           # Node 22 下会在 outline.test.ts 抛未捕获错误导致门禁失败；
@@ -50,7 +50,7 @@ jobs:
         run: pnpm test
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
 
       - name: Test MCP server
         run: cargo test --manifest-path mcp-server/Cargo.toml
@@ -87,6 +87,59 @@ jobs:
       - name: Check Tauri app (Rust)
         run: cargo check --manifest-path src-tauri/Cargo.toml
 
+      # src-tauri 的 Rust 用例此前完全不在 PR 门禁里（只在三平台 build job 编译），
+      # 其中包含 git filter 旁路探针、路径逃逸、删除可信根等安全回归用例——
+      # 这类逻辑一旦回归，必须在 PR 阶段就红灯，而不是等打 tag 才发现。
+      - name: Test Tauri app (Rust)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      # web/ 与 OSserver/ 是独立的 npm 工程（各有自己的 package-lock.json），
+      # 不能用 pnpm：web/ 是 npm workspaces 根（workspaces: server, web-client），
+      # 锁文件在 web/package-lock.json，web/server 是其 workspace 成员；
+      # 从 web/server 里执行 npm ci 会向上解析到 web/ 根并按 web/package-lock.json 安装。
+      - name: Test web server
+        run: |
+          cd web/server
+          npm ci
+          npm run check
+          npm test
+
+      - name: Test collaboration server
+        run: |
+          cd OSserver
+          npm ci
+          npm test
+
+      # 依赖审计目前是 warn-only（continue-on-error），不是 fail-closed。原因：
+      # - 桌面端 pnpm audit --prod 仍有 1 条 high：source-map-js 的事件循环 DoS
+      #   （GHSA-68fv-2mgg-jv7q），经 @milkdown/kit → @vue/compiler-dom →
+      #   @vue/compiler-core 传递引入；它是构建期传递依赖，实测运行时代码未进入产物。
+      # - web 端 npm audit --omit=dev 汇总为 3 vulnerabilities (2 moderate, 1 high)：
+      #   唯一的 high 包是 @fastify/static@8.3.0，其下挂 4 条公告——
+      #   目录列表路径穿越（GHSA-pr96-94w5-mx2h）、
+      #   编码路径分隔符导致的路由守卫绕过（GHSA-x428-ghpx-8j92）、
+      #   非规范 URL 路径导致的 Authorization 绕过（GHSA-8pvw-jcv7-9cmj）、
+      #   路径穿越导致的路由守卫绕过（GHSA-83w8-p2f5-377r）；
+      #   修复需破坏性升级到 @fastify/static@11.x（npm audit fix --force 判定为 breaking change）。
+      #   另 2 条 moderate 来自 glob / minimatch 的传递依赖，随上面那次升级一并消除。
+      # 等上述残余公告清零后，再去掉 continue-on-error 改为 fail-closed。
+      # OSserver 当前 npm audit --omit=dev 为 0 vulnerabilities，仍保留该步骤以防回归。
+      - name: Audit dependencies (desktop, warn-only)
+        run: pnpm audit --prod
+        continue-on-error: true
+
+      - name: Audit dependencies (web, warn-only)
+        run: |
+          cd web/server
+          npm audit --omit=dev
+        continue-on-error: true
+
+      - name: Audit dependencies (collaboration server, warn-only)
+        run: |
+          cd OSserver
+          npm audit --omit=dev
+        continue-on-error: true
+
       - name: Build frontend
         run: pnpm build
 
@@ -102,11 +155,35 @@ jobs:
         run: BUILD_SOURCEMAP=1 pnpm build
 
       - name: Upload sourcemap build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: dist-with-sourcemap
           path: dist
           retention-days: 14
+
+  # Windows 路径语义回归：本机 Linux 无法实测 Windows 的大小写不敏感路径语义，
+  # 只能靠 CI 上的真实 Windows runner 覆盖。刻意不依赖 check / build job：
+  # 它只是补测试覆盖，不应阻塞三平台打包，也不该把打包的失败面一起放大。
+  windows-test:
+    name: Windows path-semantics tests
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 24
+          cache: 'pnpm'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          toolchain: stable
+      - run: pnpm install --frozen-lockfile
+      # src-tauri/icons/ 被 .gitignore 忽略，Windows 上 tauri-build 的 build script
+      # 要读 icons/icon.ico 打 Windows 资源，没有它 cargo test 会报 "failed to open icon"。
+      - run: pnpm exec tauri icon ./Flymdnew.png
+      - name: Test Tauri app (Rust, Windows path semantics)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: pnpm vitest run src/core/sanitize.test.ts src/extensions/
 
   build:
     # 门禁先行：check 失败就不再进行耗时的跨平台打包
@@ -137,16 +214,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa  # v4
         # 不写 version：版本统一由 package.json 的 packageManager（pnpm@10.28.0）决定。
         # pnpm/action-setup@v4 新版会同时检查 action 的 version 输入与 packageManager，
         # 两者都写会直接报 "Multiple versions of pnpm specified" 而失败。
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           # Node 24：pdfjs-dist 6.3.x 使用 Promise.try（需 Node 23+），
           # Node 22 下会在 outline.test.ts 抛未捕获错误导致门禁失败；
@@ -160,7 +237,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         with:
           targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
@@ -264,7 +341,7 @@ jobs:
           fi
       - name: Upload DMG workdir on failure
         if: failure() && startsWith(matrix.platform, 'macos-')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: dmg-workdir-${{ matrix.arch }}
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/
@@ -295,7 +372,7 @@ jobs:
 
       - name: Upload standalone MCP server (Windows)
         if: matrix.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-mcp-Windows-x64
           # 带平台后缀：GitHub Release 不允许同名资产，
@@ -305,7 +382,7 @@ jobs:
 
       - name: Upload standalone MCP server (Linux)
         if: matrix.platform == 'ubuntu-22.04'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-mcp-Linux-x64
           path: mcp-server/target/release-dist/flymd-mcp-linux-x64
@@ -313,7 +390,7 @@ jobs:
 
       - name: Upload standalone MCP server (macOS)
         if: startsWith(matrix.platform, 'macos-')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-mcp-macOS-universal
           path: mcp-server/target/release-dist/flymd-mcp-macos-universal
@@ -321,7 +398,7 @@ jobs:
 
       - name: Upload artifacts (Windows Portable)
         if: matrix.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-${{ matrix.os }}-${{ matrix.arch }}-portable
           path: src-tauri/target/release/bundle/portable/*.zip
@@ -329,7 +406,7 @@ jobs:
 
       - name: Upload artifacts (Windows)
         if: matrix.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -338,7 +415,7 @@ jobs:
 
       - name: Upload artifacts (Linux)
         if: matrix.platform == 'ubuntu-22.04'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -348,7 +425,7 @@ jobs:
 
       - name: Upload artifacts (macOS)
         if: startsWith(matrix.platform, 'macos-')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -368,10 +445,10 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@26994186c0ac3ef5cae75ac16aa32e8153525f77  # v1
         with:
           files: |
             flymd-Windows-x64/**/*

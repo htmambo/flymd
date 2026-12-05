@@ -24,19 +24,24 @@ env:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    # 建 Release 需要写仓库内容。workflow 级别已把 GITHUB_TOKEN 降到
+    # contents: read（构建只需读仓库），这里单独为本 job 提权到 write。
+    # 少了这段，softprops/action-gh-release 会以 403 失败。
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout 代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: 设置 pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa  # v4
         # 不写 version：版本统一由 package.json 的 packageManager（pnpm@10.28.0）决定。
         # pnpm/action-setup@v4 新版会同时检查 action 的 version 输入与 packageManager，
         # 两者都写会直接报 "Multiple versions of pnpm specified" 而失败。
 
       - name: 设置 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           # jsdom@30 要求 ^22.22.2 || ^24.15.0 || >=26.0.0
           # Node 24：与 build.yml 一致（pdfjs-dist 6.3.x 需要 Promise.try → Node 23+）
@@ -44,7 +49,7 @@ jobs:
           cache: 'pnpm'
 
       - name: 设置 Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
         with:
           toolchain: stable
 
@@ -56,13 +61,13 @@ jobs:
           rustup target add i686-linux-android
 
       - name: 设置 Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3  # v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: 设置 Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407  # v3
 
       - name: 安装 Android NDK
         run: |
@@ -76,9 +81,14 @@ jobs:
       - name: 类型检查
         run: pnpm exec tsc --noEmit
 
+      # src-tauri 的 Android 工程初始化用仓库已声明的 @tauri-apps/cli
+      # （根 package.json devDependencies: "^2.11.2"）。
+      # 此前这里是 `pnpm install -g @tauri-apps/cli`（全局、未钉版），
+      # 既绕过了锁文件、又把供应链面放大到「装到什么算什么」。
+      # 已确认 npx / pnpm exec 在本地存在 node_modules/.bin/tauri 时优先用本地版本，
+      # 所以直接删掉全局安装即可；pnpm install --frozen-lockfile 已在前面装好本地 CLI。
       - name: 初始化 Tauri Android 项目
         run: |
-          pnpm install -g @tauri-apps/cli
           pnpm exec tauri android init || echo "Android project already initialized"
 
       - name: 构建前端
@@ -106,7 +116,7 @@ jobs:
 
       - name: 上传 APK 产物 (Debug)
         if: ${{ github.event.inputs.build_type == 'debug' || github.event.inputs.build_type == '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-android-debug
           path: src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
@@ -114,7 +124,7 @@ jobs:
 
       - name: 上传 APK 产物 (Release)
         if: ${{ github.event.inputs.build_type == 'release' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-android-release
           path: src-tauri/gen/android/app/build/outputs/apk/release/*.apk
@@ -122,15 +132,18 @@ jobs:
 
       - name: 上传 AAB 产物 (Release)
         if: ${{ github.event.inputs.build_type == 'release' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: flymd-android-bundle
           path: src-tauri/gen/android/app/build/outputs/bundle/release/*.aab
           if-no-files-found: warn
 
+      # 本工作流只由 workflow_dispatch 触发，refs/tags/ 条件永远为假，
+      # 此前导致 release 构建永远不会创建 GitHub Release。
+      # 改为按触发事件 + 构建类型判断。
       - name: 创建 Release (仅 Release 构建)
-        if: ${{ github.event.inputs.build_type == 'release' && startsWith(github.ref, 'refs/tags/') }}
-        uses: softprops/action-gh-release@v1
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}
+        uses: softprops/action-gh-release@26994186c0ac3ef5cae75ac16aa32e8153525f77  # v1
         with:
           files: |
             src-tauri/gen/android/app/build/outputs/apk/release/*.apk

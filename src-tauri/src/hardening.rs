@@ -126,6 +126,145 @@ pub fn is_symlink(path: &Path) -> bool {
 }
 
 // ============================================================
+// 敏感凭据目录（$HOME 之下）
+// ============================================================
+
+/// 受保护的凭据目录清单（**单段**目录名，位于 $HOME 之下）。
+///
+/// 命中判定基于「段序列」比较，因此 `$HOME/.ssh` 与 `$HOME/a/.ssh` 都会命中；
+/// 而不含清单名的普通路径（`$HOME/Documents/notes`）不受影响。
+///
+/// 注意：**不要**把 `Library` 这类词加进来——它是多段条目 `Library/Keychains`
+/// 的首段，单段化会让 `$HOME/Library/MyNotes` 这类正常目录被误拒。
+pub const SENSITIVE_HOME_DIR_NAMES: [&str; 9] = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".config",
+  ".kube",
+  ".docker",
+  ".gnome",
+  ".password-store",
+  ".mozilla",
+];
+
+/// 受保护的凭据目录清单（**多段**相对路径，位于 $HOME 之下）。
+///
+/// 命中判定基于「段序列」比较，条目同时覆盖两个方向：
+///   - 条目段序列是子路径的**前缀** → `$HOME/Library/Keychains` 及其子路径命中；
+///   - 子路径段序列是条目段序列的**前缀** → `$HOME/Library`、`$HOME/.local`、
+///     `$HOME/.local/share` 这些祖先目录命中。
+pub const SENSITIVE_HOME_DIR_SUBPATHS: [&str; 2] = [".local/share/keyrings", "Library/Keychains"];
+
+/// 平台相关的大小写折叠：Windows 与 macOS 的文件系统默认大小写不敏感。
+///
+/// 这个常量只在**调用点**使用；折叠逻辑本身是纯函数（见 `normalize_segments`），
+/// 所以在 Linux 上也能直接测试折叠分支——否则折叠代码在本机从未被执行过，
+/// 写错了也不会有任何测试变红。
+pub const CASE_INSENSITIVE_FS: bool = cfg!(windows) || cfg!(target_os = "macos");
+
+/// 归一化路径段序列：分隔符统一为 `/`（兼容 Windows 的 `\`），丢弃空段与 `.` 段；
+/// `case_insensitive` 为真时折叠每段的大小写。
+///
+/// 纯函数：不读平台、不读环境变量——大小写折叠由调用方显式传入。
+pub fn normalize_segments(raw: &str, case_insensitive: bool) -> Vec<String> {
+  raw.split(|c| c == '/' || c == '\\')
+    .map(|s| s.trim())
+    .filter(|s| !s.is_empty() && *s != ".")
+    .map(|s| {
+      if case_insensitive {
+        s.to_lowercase()
+      } else {
+        s.to_string()
+      }
+    })
+    .collect()
+}
+
+/// 判定「库根相对 $HOME 的子路径」是否命中敏感目录清单。
+///
+/// 命中条件（析取式，三支）：
+///   (A) 子路径段序列以某个**多段条目**的段序列为前缀；
+///   (B) 子路径的**任一段**等于某个**单段条目**；
+///   (C) 子路径段序列是某个**多段条目**段序列的**前缀**（祖先方向）。
+///
+/// 已知取舍（有意保留，不得收紧）：
+///   - `$HOME/Documents/Library/notes` **不**命中（`Documents` 不在敏感段序列起始位置）；
+///   - `$HOME/Library/MyNotes` **不**命中（`Library` 不是单段条目，`MyNotes` 也不是
+///     `Library/Keychains` 的前缀）；
+///   - `$HOME/.local/share/<应用名>` **不**命中（应用名不等于 `keyrings`）。
+///   被 (C) 额外拦下的只有 `$HOME/Library`、`$HOME/.local`、`$HOME/.local/share`
+///   这三个敏感路径的祖先目录。
+///
+/// `case_insensitive` 显式控制大小写折叠（平台判定在调用点）。
+pub fn is_sensitive_home_path_with(raw_rel: &str, case_insensitive: bool) -> bool {
+  let segs = normalize_segments(raw_rel, case_insensitive);
+  if segs.is_empty() {
+    return false;
+  }
+  // (B) 任一段等于某个单段条目（`.ssh` / `.aws` / ... ）
+  for name in SENSITIVE_HOME_DIR_NAMES {
+    let pat = normalize_segments(name, case_insensitive);
+    if pat.len() != 1 {
+      continue;
+    }
+    if segs.iter().any(|s| *s == pat[0]) {
+      return true;
+    }
+  }
+  // (A) / (C) 多段条目：两个方向的前缀关系
+  for sub in SENSITIVE_HOME_DIR_SUBPATHS {
+    let pat = normalize_segments(sub, case_insensitive);
+    if pat.len() < 2 {
+      continue;
+    }
+    // (A) 条目段序列是子路径的前缀（条目在前）
+    if segs.len() >= pat.len() && segs[..pat.len()] == pat[..] {
+      return true;
+    }
+    // (C) 子路径段序列是条目段序列的前缀（祖先方向）
+    if segs.len() <= pat.len() && pat[..segs.len()] == segs[..] {
+      return true;
+    }
+  }
+  false
+}
+
+/// 同上，但使用当前平台的大小写语义（见 `CASE_INSENSITIVE_FS`）。
+pub fn is_sensitive_home_path(raw_rel: &str) -> bool {
+  is_sensitive_home_path_with(raw_rel, CASE_INSENSITIVE_FS)
+}
+
+/// 计算 `target` 相对 `base` 的相对路径（`/` 分隔）；`target` 不在 `base` 之下时返回 `None`。
+///
+/// 组件级比较（不是字符串前缀）：`/lib` 与 `/library` 毫无关系。
+/// `case_insensitive` 显式控制路径前缀比较的大小写折叠（平台判定在调用点）。
+pub fn relative_path_under(base: &Path, target: &Path, case_insensitive: bool) -> Option<String> {
+  let b: Vec<std::path::Component<'_>> = base.components().collect();
+  let t: Vec<std::path::Component<'_>> = target.components().collect();
+  if t.len() < b.len() {
+    return None;
+  }
+  for (i, bc) in b.iter().enumerate() {
+    let bs = bc.as_os_str().to_string_lossy();
+    let ts = t[i].as_os_str().to_string_lossy();
+    let same = if case_insensitive {
+      bs.eq_ignore_ascii_case(&ts)
+    } else {
+      bs == ts
+    };
+    if !same {
+      return None;
+    }
+  }
+  let rest: Vec<String> = t[b.len()..]
+    .iter()
+    .map(|c| c.as_os_str().to_string_lossy().to_string())
+    .collect();
+  Some(rest.join("/"))
+}
+
+// ============================================================
 // 外部服务 URL 校验
 // ============================================================
 
@@ -299,5 +438,130 @@ mod tests {
   fn service_base_strips_trailing_slash() {
     let r = check_service_base("https://example.com/", true, &[]).unwrap();
     assert_eq!(r.base, "https://example.com");
+  }
+
+  // ---------- 敏感凭据目录（$HOME 之下） ----------
+
+  #[test]
+  fn sensitive_single_segment_names_are_rejected() {
+    // 单段条目：`.ssh` / `.aws` / `.config` 等凭据目录
+    for name in [
+      ".ssh",
+      ".aws",
+      ".gnupg",
+      ".config",
+      ".kube",
+      ".docker",
+      ".gnome",
+      ".password-store",
+      ".mozilla",
+    ] {
+      assert!(
+        is_sensitive_home_path(name),
+        "敏感目录应被拒: {name}"
+      );
+    }
+  }
+
+  #[test]
+  fn sensitive_multi_segment_subpath_is_rejected() {
+    // 多段条目 `.local/share/keyrings` 及其子路径
+    assert!(is_sensitive_home_path(".local/share/keyrings"));
+    assert!(is_sensitive_home_path(".local/share/keyrings/login.keyring"));
+  }
+
+  #[test]
+  fn sensitive_macos_keychain_is_rejected() {
+    // 多段条目 `Library/Keychains` 及其子路径
+    assert!(is_sensitive_home_path("Library/Keychains"));
+    assert!(is_sensitive_home_path("Library/Keychains/login.keychain"));
+  }
+
+  #[test]
+  fn ancestors_of_sensitive_paths_are_rejected() {
+    // 命中侧钉死分支 (C)：敏感路径的**祖先**目录同样不能当库根。
+    // 这三条分别对应两个多段条目的祖先方向；
+    // 若 (A)/(C) 的两个方向写反，这三条会立刻转红。
+    assert!(is_sensitive_home_path("Library"), "$HOME/Library 应被拒");
+    assert!(is_sensitive_home_path(".local"), "$HOME/.local 应被拒");
+    assert!(is_sensitive_home_path(".local/share"), "$HOME/.local/share 应被拒");
+  }
+
+  #[test]
+  fn user_directory_named_library_is_not_rejected() {
+    // 防「把 Library/Keychains 拆成两个单段名」的误实现：
+    // 以 library 为核心概念的笔记应用，`$HOME/Documents/Library/notes` 是合理库根。
+    assert!(!is_sensitive_home_path("Documents/Library/notes"));
+    // 同理，`Library` 单独出现只是普通目录名（除非它正好是多段条目的祖先）。
+    assert!(!is_sensitive_home_path("Library/MyNotes"));
+  }
+
+  #[test]
+  fn macos_app_data_root_is_not_rejected() {
+    // `$HOME/.local/share/<应用名>` 是常见应用数据根，不应被拒
+    assert!(!is_sensitive_home_path(".local/share/com.example.app"));
+    assert!(!is_sensitive_home_path(".local/share/flymd"));
+  }
+
+  #[test]
+  fn case_folded_variants_are_rejected() {
+    // 折叠语义的纯函数直调（平台无关，Linux 上可执行）：
+    // 折叠被省略或方向写反 → 本测试立刻转红。
+    assert_eq!(
+      normalize_segments(".SSH", true),
+      vec![".ssh".to_string()],
+      "折叠后应与 .ssh 等价"
+    );
+    assert!(is_sensitive_home_path_with(".SSH", true), ".SSH 折叠后应命中 .ssh");
+    assert!(
+      is_sensitive_home_path_with(".CONFIG", true),
+      "$HOME/.CONFIG 折叠后应被拒"
+    );
+    assert!(
+      is_sensitive_home_path_with("library/keychains", true),
+      "library/keychains 折叠后应命中 Library/Keychains"
+    );
+  }
+
+  #[test]
+  fn literal_case_variants_are_not_matched() {
+    // 字面语义：大小写不同即不是同一个目录，不应误判为敏感
+    assert_eq!(normalize_segments(".SSH", false), vec![".SSH".to_string()]);
+    assert_ne!(
+      normalize_segments(".SSH", false),
+      normalize_segments(".ssh", false),
+      "字面语义下 .SSH 不等于 .ssh"
+    );
+    assert!(!is_sensitive_home_path_with(".SSH", false));
+    assert!(!is_sensitive_home_path_with("library/keychains", false));
+  }
+
+  #[test]
+  fn case_insensitive_constant_matches_platform() {
+    // 平台常量只在调用点出现；这里钉死它在当前平台的取值。
+    assert_eq!(
+      CASE_INSENSITIVE_FS,
+      cfg!(windows) || cfg!(target_os = "macos"),
+      "折叠常量应与平台一致"
+    );
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    assert!(!CASE_INSENSITIVE_FS, "Linux 上不应折叠大小写");
+  }
+
+  #[test]
+  fn relative_path_under_is_component_based() {
+    let base = Path::new("/home/u");
+    assert_eq!(
+      relative_path_under(base, Path::new("/home/u/.ssh"), false).as_deref(),
+      Some(".ssh")
+    );
+    // 前缀相同但不是同一目录 → 不算在其下
+    assert!(relative_path_under(base, Path::new("/home/user2"), false).is_none());
+    assert!(relative_path_under(base, Path::new("/etc"), false).is_none());
+    // home 本身 → 空相对路径
+    assert_eq!(
+      relative_path_under(base, Path::new("/home/u"), false).as_deref(),
+      Some("")
+    );
   }
 }

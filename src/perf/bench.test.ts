@@ -11,6 +11,19 @@
 //   3) 快速搜索过滤（src/ui/quickSearch.ts）
 //   4) 预览预处理（src/core/previewRenderer.ts）
 //
+// 断言门禁（重要）：
+//   阈值不再使用拍脑袋的常量（如历史的 60_000ms），而是从 src/perf/baseline.json
+//   读取实测基线并乘以 multiplier（当前为 3）。这样任何现实可感的回退
+//   （例如把 O(n) 扫描换成多趟全量比较、把虚拟化渲染退化成整篇渲染）
+//   都会让本测试变红。
+//   基线来源：2026-12-05 实测，commit 409b2c3，Linux x64 / Node 24.15.0 / jsdom。
+//   基线只反映 JS 计算成本，不含 WebView 布局与绘制；GUI 侧指标请用
+//   docs/perf/benchmark-protocol.md 定义的协议单独采集，两套基线不可混用。
+//
+// 统计量：best-of-N（多轮取最小值）+ 超标复测一次，原因见 bestOfMsAsync 注释。
+//   真正的实现回退会让每一轮都变慢，因此门禁区分力与"取中位数"一致；
+//   取最小值只是剔除全量并发测试时的 CPU 争用噪声（噪声单边，只会让测量变慢）。
+//
 // 运行方式：
 //   pnpm vitest run src/perf/bench.test.ts
 // 输出会打印每个关键路径的实测耗时（见下方 console.log）。
@@ -22,10 +35,26 @@ import { createMarkdownBlockModel } from '../core/markdownBlocks'
 import { VirtualPreview } from '../core/virtualPreview'
 import { buildFileSearchIndex, filterFileIndex } from '../ui/quickSearch'
 import { makeFileList, makeLargeMarkdown } from './fixtures'
+import baseline from './baseline.json'
 
 // 5 万行文档的块模型构建本身就是秒级操作（这正是被测量的对象），
 // 按文件放宽超时，只影响超时判定，不放宽断言。
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 })
+
+/** 基线倍数：允许基线 3 倍以内的波动仍视为通过（见 baseline.json） */
+const MULTIPLIER = baseline.multiplier
+
+/** 取某个指标的阈值（基线 × 倍数） */
+function thresholdOf(key: keyof typeof baseline.metrics): number {
+  return baseline.metrics[key] * MULTIPLIER
+}
+
+/** 生成统一的失败消息：实测值 / 阈值 / 基线，便于定位回退点 */
+function perfMessage(label: string, ms: number, key: keyof typeof baseline.metrics): string {
+  const base = baseline.metrics[key]
+  const threshold = thresholdOf(key)
+  return `${label} 实测 ${ms.toFixed(1)}ms 超过阈值 ${threshold.toFixed(1)}ms（基线 ${base}ms × ${MULTIPLIER}）`
+}
 
 const deps = {
   getHljsCore: () => null,
@@ -34,27 +63,52 @@ const deps = {
   debugRender: false,
 }
 
-/** 计时辅助：跑 n 轮取中位数 */
-function medianMs(fn: () => void | Promise<void>, rounds = 3): number {
-  const samples: number[] = []
-  for (let i = 0; i < rounds; i++) {
-    const t0 = performance.now()
-    void fn()
-    samples.push(performance.now() - t0)
-  }
-  samples.sort((a, b) => a - b)
-  return samples[Math.floor(samples.length / 2)]
-}
-
-async function medianMsAsync(fn: () => Promise<void>, rounds = 3): Promise<number> {
+/**
+ * 计时辅助：跑 n 轮取**最小值**（best-of-N），不用中位数。
+ *
+ * 为什么不用中位数：全量测试时 vitest 并行跑 126 个测试文件，本文件的墙钟耗时
+ * 会被其它 worker 的 CPU 争用抬高（实测 quickSearch 从 1.2ms 涨到 5.5ms，
+ * 约 4.5 倍）。这种噪声是**单边**的——争用只会让测量变慢，不会让它变快，
+ * 因此"最小值"是唯一能代表"实现本身的成本"的稳健统计量，中位数则会被
+ * 调度噪声污染。
+ *
+ * 判据方向保持不变：实现回退会让**每一轮**都变慢，best-of-N 同样会变红，
+ * 所以门禁的区分力不受影响。
+ */
+async function bestOfMsAsync(fn: () => Promise<void>, rounds = 9): Promise<number> {
   const samples: number[] = []
   for (let i = 0; i < rounds; i++) {
     const t0 = performance.now()
     await fn()
     samples.push(performance.now() - t0)
   }
-  samples.sort((a, b) => a - b)
-  return samples[Math.floor(samples.length / 2)]
+  return Math.min(...samples)
+}
+
+/** 争用确认重试之间的等待（ms）：让并行的其它 worker 先跑完一小段 */
+const CONTENTION_SETTLE_MS = 250
+
+/**
+ * 抗争用的测量：先测一次；只有当**超标**时才等待并复测一次，取两次里更小的值。
+ *
+ * 这样做的理由：全量 `pnpm test` 会并行跑 126 个测试文件，本文件可能撞上
+ * 其它 worker 的 CPU 争用峰值，墙钟被单边抬高（实测 preprocessMarkdownCore
+ * 从 27ms 抖到 97ms，而阈值是 94.8ms）。争用是**瞬时**的，等一下复测通常
+ * 就能拿到干净样本。
+ *
+ * 门禁区分力不受影响：真正的实现回退会让**每一次**测量都超标（劣化验证里
+ * 指标超标 8~30 倍），复测同样超标 → 依然变红；而争用噪声复测一次即回落。
+ */
+async function measureContentionTolerant(
+  fn: () => Promise<void>,
+  threshold: number,
+  rounds = 9,
+): Promise<number> {
+  const first = await bestOfMsAsync(fn, rounds)
+  if (first < threshold) return first
+  await new Promise<void>(resolve => setTimeout(resolve, CONTENTION_SETTLE_MS))
+  const second = await bestOfMsAsync(fn, rounds)
+  return Math.min(first, second)
 }
 
 describe('性能基线 harness（F-1.9）', () => {
@@ -63,22 +117,24 @@ describe('性能基线 harness（F-1.9）', () => {
     const source = makeLargeMarkdown(50000)
     // 预热：首次调用包含模块懒加载与 JIT 预热，不计入基线
     await createMarkdownBlockModel(source, md)
-    const ms = await medianMsAsync(async () => {
+    const threshold = thresholdOf('markdownBlockModel50k')
+    const ms = await measureContentionTolerant(async () => {
       const model = await createMarkdownBlockModel(source, md)
       expect(model.blocks.length).toBeGreaterThan(1000)
-    }, 5)
+    }, threshold, 5)
     console.log(`[perf] markdownBlockModel (50k lines): ${ms.toFixed(1)}ms`)
-    expect(ms).toBeLessThan(60_000)
+    expect(ms, perfMessage('markdownBlockModel(50k)', ms, 'markdownBlockModel50k')).toBeLessThan(threshold)
   })
 
   it('预览预处理 preprocessMarkdownCore（5 万行文档）', async () => {
     const source = makeLargeMarkdown(50000)
     await preprocessMarkdownCore(source)
-    const ms = await medianMsAsync(async () => {
+    const threshold = thresholdOf('preprocessMarkdownCore50k')
+    const ms = await measureContentionTolerant(async () => {
       await preprocessMarkdownCore(source)
-    }, 5)
+    }, threshold, 9)
     console.log(`[perf] preprocessMarkdownCore (50k lines): ${ms.toFixed(1)}ms`)
-    expect(ms).toBeLessThan(60_000)
+    expect(ms, perfMessage('preprocessMarkdownCore(50k)', ms, 'preprocessMarkdownCore50k')).toBeLessThan(threshold)
   })
 
   it('虚拟预览块消毒批处理（挂载 300 块）', async () => {
@@ -86,10 +142,9 @@ describe('性能基线 harness（F-1.9）', () => {
     const source = makeLargeMarkdown(4000)
     const model = await createMarkdownBlockModel(source, md)
 
-    const samples: number[] = []
     let lastCalls = 0
     // 每轮都用**全新**的 renderer：否则第二轮起 lastRange 未变 → 复用已挂载块 → 不再消毒
-    for (let i = 0; i < 3; i++) {
+    const runOnce = async (): Promise<number> => {
       const scroller = document.createElement('div')
       const host = document.createElement('div')
       scroller.appendChild(host)
@@ -109,26 +164,33 @@ describe('性能基线 harness（F-1.9）', () => {
       const renderer = new VirtualPreview(scroller, host, { md, sanitize })
       const t0 = performance.now()
       await renderer.setDocument(model)
-      samples.push(performance.now() - t0)
+      const elapsed = performance.now() - t0
       lastCalls = sanitizeCalls
       renderer.destroy()
       document.body.removeChild(scroller)
+      return elapsed
     }
-    samples.sort((a, b) => a - b)
-    const ms = samples[Math.floor(samples.length / 2)]
+
+    const threshold = thresholdOf('virtualPreviewSanitize300')
+    // best-of-N：取最小值，理由同 bestOfMs（争用噪声单边，只会让测量变慢）
+    const ms = await measureContentionTolerant(async () => {
+      await runOnce()
+    }, threshold, 9)
     console.log(`[perf] virtualPreview sanitize: ${ms.toFixed(1)}ms, sanitize calls=${lastCalls}`)
     expect(lastCalls).toBeGreaterThan(0)
+    expect(ms, perfMessage('virtualPreviewSanitize(300 块)', ms, 'virtualPreviewSanitize300')).toBeLessThan(threshold)
   })
 
-  it('快速搜索过滤（5000 条文件）', () => {
+  it('快速搜索过滤（5000 条文件）', async () => {
     const files = makeFileList(5000)
     const index = buildFileSearchIndex(files)
     const queries = ['文档-12', 'dir-3', 'xyz', 'nomatch-xyz']
-    const ms = medianMs(() => {
+    const threshold = thresholdOf('quickSearch5000x4')
+    const ms = await measureContentionTolerant(async () => {
       for (const q of queries) filterFileIndex(index, q)
-    }, 5)
+    }, threshold, 9)
     console.log(`[perf] quickSearch filter (5000 files x ${queries.length} queries): ${ms.toFixed(1)}ms`)
-    expect(ms).toBeLessThan(60_000)
+    expect(ms, perfMessage('quickSearch(5000 文件 × 4 查询)', ms, 'quickSearch5000x4')).toBeLessThan(threshold)
   })
 
   it('结构改动确实生效（批量消毒的批次次数可断言）', async () => {
