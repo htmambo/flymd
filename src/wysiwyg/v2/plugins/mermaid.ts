@@ -6,7 +6,8 @@ import type { Node } from '@milkdown/prose/model'
 import type { EditorView, NodeView } from '@milkdown/prose/view'
 import { HighlightCodeBlockNodeView } from './highlight'
 import { attachOverlayError } from '../overlayError'
-import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs, stripEmptySvgSizeAttrs } from '../../../core/mermaid'
+import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs } from '../../../core/mermaid'
+import { buildSanitizedMermaidSvg } from '../../../core/mermaidSanitize'
 
 // 检测当前是否为夜间模式
 function isDarkMode(): boolean {
@@ -75,9 +76,9 @@ async function renderMermaid(container: HTMLElement, code: string) {
 
     // 包装成带工具条的容器
     container.innerHTML = ''
-    const wrap = document.createElement('div')
-    wrap.innerHTML = stripEmptySvgSizeAttrs(svg)
-    const svgEl = wrap.firstElementChild as SVGElement | null
+    // 安全整改 F-1.3：mermaid 自身的 strict 消毒放行 foreignObject，
+    // 与项目预览策略不一致。这里统一走 buildSanitizedMermaidSvg 做项目侧二次消毒。
+    const svgEl = await buildSanitizedMermaidSvg(svg)
     if (svgEl) {
       const fig = document.createElement('div')
       fig.className = 'mmd-figure'

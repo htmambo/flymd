@@ -53,6 +53,17 @@ docs/Task/
 
 ### Archive (新增 2026-06-26)
 
+- ✅ [2026-12-05-security-performance-hardening.md](Archive/2026-12/2026-12-05-security-performance-hardening.md) — 安全与性能整改落地（2026-12-05 全仓审计后的 7 个批次，阻断 5 条提权链）
+  - **威胁模型先行**：按「插件源被投毒 / 恶意共享库 / 恶意插件 / 渲染层被内容攻破 / 恶意协作客户端 / 本地恶意软件」六类对手建模，每条修复项声明所针对的对手
+  - **阻断的提权链**：① 插件更新绕过钉死摘要 → 更新必须带摘要、缺失即拒、激活期复验落盘代码、市场索引 33 条全部钉摘要；② 删除命令可信根由调用方自供 → 可信根改由服务端维护（canonicalize + 组件级匹配）；③ 库目录 git 配置 RCE → `-c` 覆盖 + 空 config + **filter 四键中和（clean/smudge/process/required）** + plumbing 暂存；④ PicList SSRF + 任意文件外传；⑤ Tauri 能力面全盘通配 → 静态 `"**"` 全撤，库根改由原生对话框 + 运行时 `allow_directory` 授予
+  - **实测证据**（非推断）：git filter 探针在加固前**确实被创建**（RCE 可复现）、加固后不再生成；OSserver 5 个原始攻击向量（XFF 轮换/房间抢注/200KB name 放大/房间级 update 放大/未认证连接）对抗实测全部被缓解；Mermaid CSS 注入 3 例原实现失败（可利用）→ 修复后全绿
+  - **能力面门禁**：`scripts/check-tauri-scope.mjs` 接入 `pnpm build`，同时扫描 `tauri.conf.json` 内联 capability 与 `src-tauri/capabilities/*.json`（后者当前不存在但将来新增不能绕过）；用违规样本实测验证会变红
+  - **性能**：所见模式块级 `$$` 的整篇 `replaceAll`（240ms 全文重建 + 光标跳尾）→ changed-range 局部 dispatch；虚拟预览逐块串行消毒 → 分批 `Promise.all`；`quickSearch` 防抖；全文搜索加库范围校验与字节预算；`download_file` 同步 IO 移出 async；MCP backlinks O(链接数×行数) → O(行数+链接数)
+  - **全量验证**：前端 **125 文件 / 1414 用例**、src-tauri **86+15**、mcp-server **47+67**、web/server **20 文件 / 214 用例**、OSserver **11 例** —— 全部全绿；`pnpm audit` critical **2 → 0**
+  - **外审**：需求轮 R1 + 计划轮 R2 + 代码轮 R3，`coding-bridge` 均返回 NEEDS_CHANGES 并逐条处置；R3 的 12 条 risk **采纳 3 条**（git filter process 通道、Mermaid CSS 注入面、undo 栈污染）**并已修复**，驳回 9 条（附代码/实测证据，如「math 局部重解析用过期 state」「changedRange 只记最后一次」「自触发无限循环」经核实均不成立）
+  - **上线前必做**：① web/server 需配置 `FLYMD_MASTER_KEY`（缺失即拒绝启动，有意 fail-closed）；② 三个 `FLYMD_STRICT_*_SCOPE` 开关默认关闭，上线前应手动置 1（`FLYMD_STRICT_FS_SCOPE=1` 会要求库目录重新授权一次）
+  - **有意未落地**：市场索引签名（PKI，另立任务，**本轮无法闭合的最大缺口**——钉死摘要的安全性依赖索引本身可信，而默认源是可变分支）、插件进程级隔离、`unsafe-headers` feature 移除（需实机回归）、明文 http 的 WebDAV 改走 Rust 代理、阅读模式的真正块级增量解析（降级为小收益，未留死代码）
+
 - ✅ [2026-11-29-wysiwyg-table-context-add-row-column.md](Archive/2026-11/2026-11-29-wysiwyg-table-context-add-row-column.md) — 所见模式表格右键菜单新增「添加行（上/下）」「添加列（左/右）」（完成 2026-11-29）
   - **根因**：Milkdown 的 GFM 表格 schema 与 stock prosemirror-tables 不同 —— 表格内容为 `table_header_row table_row+`，且两种行类型共用 `tableRole: "row"`，导致 `tableNodeTypes(schema).row` 二义。**实测原生 `addRowBefore` 在表头行会清空表头单元格并丢失正文行**
   - **实现**：新建 `src/wysiwyg/v2/tableOps.ts` 纯逻辑模块 —— **整表节点重建 + 单步 `tr.replaceWith`**（规避逐格 insert 的位置算术与 mapping 漂移）；表头按**结构**判定（table 首个子节点即表头行），不依赖类型名，天然规避二义

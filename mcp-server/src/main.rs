@@ -179,6 +179,9 @@ fn print_config(lib: &Library) {
         "库根": lib.root().to_string_lossy(),
         "排除规则": cfg.exclude,
         "保留规则": cfg.allow,
+        // 库级（不可信）来源的保留规则：它们不能解禁受保护的技术目录，
+        // 列出来是为了让「规则写了但没生效」这件事可自查。
+        "库级保留规则（不可信，不能解禁技术目录）": cfg.library_allow,
         "已加载的配置文件": sources,
         "库内实际被排除的目录": excluded,
         "笔记总数": lib.notes().len(),

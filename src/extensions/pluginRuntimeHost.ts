@@ -11,6 +11,7 @@ import {
   getPluginUpdateStates,
   fetchTextSmart,
   getEffectivePluginEnableMap,
+  resolvePinnedUpdateSha256,
 } from './runtime'
 import { LIBRARY_CHANGED_EVENT, LIBRARY_CONFIG_CHANGED_EVENT, getLibraryScope } from '../core/libraryConfig'
 import {
@@ -555,15 +556,29 @@ export function initPluginRuntime(
     const enabled = !!p.enabled
     const showInMenuBar =
       typeof p.showInMenuBar === 'boolean' ? p.showInMenuBar : true
+
+    // 更新必须携带**索引钉死的摘要**（跨来源信任锚）。
+    // 旧实现没传，安装核心只能退化为 manifest 自声明的 integrity——而 manifest 与
+    // main.js 同源同次下载，攻击者控制来源后两者可同时替换，校验恒等式恒成立。
+    // 索引里取不到钉死摘要（插件下架/改名/索引缺摘要）时直接拒绝更新，
+    // 不允许"无摘要也放行"的降级路径。
+    let marketItems: InstallableItem[] = []
+    try {
+      marketItems = await pluginMarket.loadInstallablePlugins(false)
+    } catch {
+      marketItems = FALLBACK_INSTALLABLES.slice()
+    }
+    const pinned = resolvePinnedUpdateSha256(p, marketItems)
+
     try {
       await deactivatePlugin(p.id)
     } catch {}
-    try {
-      await removePluginDir(p.dir)
-    } catch {}
+    // 注意：**不删旧目录**。安装核心走"先装到暂存目录 → 校验通过 → 切换"，
+    // 失败时旧版本原地保留（见 runtime.ts 的 promoteStagedDir）。
     const rec = await installPluginFromGit(info.manifestUrl, {
       enabled,
       showInMenuBar,
+      expectedSha256: pinned,
     })
     try {
       if (enabled) await activatePlugin(rec)

@@ -29,7 +29,7 @@ import * as ollama from "./providers/ollama.js";
 import * as generic from "./providers/generic-openai.js";
 import { makeCacheKey } from "./cache.js";
 import type { UsageService } from "./usage.js";
-import { decryptApiKey } from "../../utils/crypto.js";
+import { decryptSecret, isEncrypted } from "../../utils/crypto.js";
 import type { AlertPayload } from "../notify/types.js";
 import type { NotifyService } from "../notify/index.js";
 
@@ -73,13 +73,10 @@ export function loadProviderConfigs(settings: Array<{ key: string; value: unknow
     if (!["openai", "anthropic", "ollama", "generic-openai"].includes(protocol)) continue;
     if ((fields.enabled as any) === false) continue;
     let apiKey = String(fields.apiKey || "");
-    // 加密存储检测:如果 apiKey 是密文(以 enc:v1: 前缀),自动解密
-    if (apiKey.startsWith("enc:v1:")) {
-      try {
-        apiKey = decryptApiKey(apiKey.slice("enc:v1:".length)) || apiKey;
-      } catch {
-        // 解密失败保留原值(走错误路径)
-      }
+    // 加密存储检测:如果 apiKey 是密文(以 enc:v1: 前缀),自动解密。
+    // 解密失败**不**静默回退(会掩盖密文损坏/主密钥不匹配),直接抛错。
+    if (isEncrypted(apiKey)) {
+      apiKey = decryptSecret(apiKey);
     }
     if (!apiKey && protocol !== "ollama") continue;
     out.push({

@@ -2,6 +2,39 @@
 
 [简体中文](ROADMAP.md) | [English](ROADMAP.en.md)
 
+## Update v2.3.0
+
+> Opening a Markdown file of unknown origin, or cloning an unfamiliar repository, no longer means handing over the whole machine.
+
+### Security hardening
+
+- **Plugin updates no longer bypass integrity verification**: an update must carry the SHA-256 pinned by the extension market, and an update without it is refused outright instead of falling back to the digest the plugin declares about itself; when a plugin is loaded at startup the digest of the on-disk code is recomputed and compared against the install record, and a mismatch prevents it from loading. All 33 entries in the market index are now pinned (the `flyshow` upstream repository no longer exists and was removed from the index)
+- **The trusted root for deletions is decided by the host**: when deleting a file or directory the trusted scope comes from the current library root and the files already opened with authorization; a root passed in by the caller can only narrow that scope, never widen it
+- **Running Git inside an unfamiliar library no longer executes commands shipped by that repository**: Git invocations now run with an empty configuration environment and an empty hooks directory, the filters declared by the repository's `.gitattributes` (including long-running process filters) are neutralized one by one, staging goes through plumbing commands that bypass filters, and external diff drivers are disabled when producing patches
+- **Image-host uploads can no longer read arbitrary local files**: both the target host and the path being read are validated (loopback addresses, cloud metadata addresses and paths outside the library are all rejected)
+- **The Tauri capability surface no longer grants blanket access**: filesystem permissions no longer cover the whole disk; application-private and library directories are granted at runtime instead. The asset protocol can no longer read the user's home directory, and the HTTP plugin no longer permits plaintext http. A new gate script runs during the build to keep these grants from being restored
+- **Charts (flowcharts and the like in Markdown) gained CSS sanitization**: styles that were previously allowed to preserve coloring are now filtered against an allowlist, removing `url()` and `@import` (which can issue network requests) and positioning properties (which can cover the screen)
+- The collaboration room service: the password-failure rate limit can no longer be bypassed with a forged forwarding header, a squatted room name no longer blocks its legitimate owner forever, and room/connection limits, field lengths and broadcast rates have all been tightened
+- Web server: refresh and access tokens are now separate, with rotation and reuse detection; search and ask endpoints gained rate limits and a concurrency cap; outbound requests pin the resolved IP after DNS lookup to block DNS rebinding; upstream API keys are stored encrypted
+- **The shared server-side token is no longer shipped in the release package**: features such as speech transcription previously relied on a client token written into the source, so anyone could extract it from the installed app. The host now reads it from an environment variable at runtime, so the value is no longer part of the distributed bundle; when it is not configured the capability is disabled explicitly instead of degrading silently
+- Dependency security upgrades: jsPDF, markdown-it and DOMPurify moved to patched versions, taking the critical advisories in the audit report from 2 down to 0
+
+### Performance
+
+- **Typing formulas in the WYSIWYG mode no longer stutters**: when a document contains block-level formulas, every edit used to rebuild the whole document (visible as the cursor jumping to the end); now only the changed formula block is rebuilt, and the automatic correction no longer occupies the undo stack
+- Document parsing in reading mode reuses the results of unchanged parts; Mermaid and syntax highlighting load only when the document actually contains such content
+- Per-block sanitization in the virtual preview is now batched, in-preview find uses binary search, and quick search gained input debouncing plus a precomputed index
+- Whole-library search now validates scope and caps how much it reads, so repeated calls cannot bog down the disk
+- MCP server: backlink lookup went from "links × lines" to linear, and lowercasing during search dropped from one allocation per line to one per file
+
+### Deployment notes
+
+- **The web server must have `FLYMD_MASTER_KEY` configured before upgrading** (for example `openssl rand -base64 32`), otherwise it refuses to start — this is deliberate, so that the key is not stored next to the database
+- Three security switches are off by default to stay compatible with existing deployments. Turn them on to apply them immediately: `FLYMD_STRICT_FS_SCOPE` (library folders must be authorized through the native folder picker), `FLYMD_STRICT_HTTP_SCOPE` (public services require https), `FLYMD_STRICT_ASSET_SCOPE` (grant the asset protocol per library folder). Note that `FLYMD_STRICT_FS_SCOPE=1` requires picking the library folder once more
+- Self-hosted WebDAV over plaintext http must move to https or wait for the upcoming local proxy support
+- Self-hosted S3 / MinIO / image hosts on a private network over plaintext http need their host listed in `FLYMD_PRIVATE_ENDPOINT_HOSTS`; a local PicList needs `FLYMD_PICLIST_ALLOWED_HOSTS`
+- Official speech transcription requires the `FLYMD_CLIENT_TOKEN_SECRET` environment variable; without it the capability is disabled
+
 ## Update v2.2.2
 
 > Opening a Markdown file of unknown origin no longer means handing over the whole machine.

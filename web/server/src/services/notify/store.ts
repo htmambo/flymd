@@ -7,6 +7,7 @@
 import type { SettingsService } from "../settings.js";
 import type { NotifyChannelConfig, NotifyChannelType } from "./types.js";
 import { NOTIFY_CHANNEL_TYPES } from "./types.js";
+import { encryptSecret, isEncrypted } from "../../utils/crypto.js";
 
 const ID_REGEX = /^[\w\-]{1,64}$/;
 const KEY_PREFIX = "notify.channels.";
@@ -56,7 +57,16 @@ export function listChannelConfigs(settings: SettingsService): NotifyChannelConf
   return listChannelsFromSettings(all);
 }
 
-/** 写一个通道(逐字段 upsert) */
+/**
+ * 写一个通道(逐字段 upsert)
+ *
+ * 凭据加密(W-1.4):`secret` / `botToken` 这类字段必须落库为密文。
+ * 这里显式加密敏感字段,SettingsService.upsert 作为唯一写入口也会按
+ * key 末段 /(key|token|secret)/i 再兜底一次 —— encryptSecret 对已带
+ * `enc:v1:` 前缀的值是幂等的,不会二次加密。
+ */
+const SECRET_FIELDS = new Set(["secret", "botToken", "token", "apiKey"]);
+
 export function writeChannel(
   settings: SettingsService,
   id: string,
@@ -66,9 +76,13 @@ export function writeChannel(
   if (!isValidChannelId(id)) throw new Error("ID 非法(仅字母数字 _-)");
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
+    const value =
+      SECRET_FIELDS.has(k) && typeof v === "string" && v && !isEncrypted(v)
+        ? encryptSecret(v)
+        : v;
     settings.upsert({
       key: `${KEY_PREFIX}${id}.${k}`,
-      value: v as any,
+      value: value as any,
       category: "system",
       visibility: "admin",
       updatedBy,

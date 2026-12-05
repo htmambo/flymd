@@ -71,6 +71,27 @@ describe("makeDedupKey", () => {
     const k = makeDedupKey("a", "b");
     expect(k).toMatch(/^[0-9a-f]{16}$/);
   });
+  it("每请求唯一的 requestId 不参与哈希(否则去重永远失效)", () => {
+    // router 的 fireAlert 会把 requestId 放进 detail;
+    // 如果它参与哈希,同一类告警的每次请求 key 都不同 → 去重形同虚设。
+    const a = makeDedupKey("ai_error", "fail", {
+      model: "gpt-4o", provider: "openai", errorType: "upstream", requestId: "req-1",
+    });
+    const b = makeDedupKey("ai_error", "fail", {
+      model: "gpt-4o", provider: "openai", errorType: "upstream", requestId: "req-2",
+    });
+    expect(a).toBe(b);
+
+    // 其它易变字段同理
+    const c = makeDedupKey("ai_error", "fail", { model: "gpt-4o", timestamp: 111 });
+    const d = makeDedupKey("ai_error", "fail", { model: "gpt-4o", timestamp: 222 });
+    expect(c).toBe(d);
+  });
+  it("稳定字段不同 → key 不同(去重仍然有效)", () => {
+    const a = makeDedupKey("ai_error", "fail", { model: "gpt-4o", errorType: "upstream" });
+    const b = makeDedupKey("ai_error", "fail", { model: "gpt-4o", errorType: "auth" });
+    expect(a).not.toBe(b);
+  });
 });
 
 describe("isValidChannelId", () => {

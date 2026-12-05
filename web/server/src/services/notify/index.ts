@@ -38,6 +38,11 @@ export class NotifyService {
   getDedup(): NotifyDedup { return this.dedup; }
   getLimiter(): NotifyRateLimiter { return this.limiter; }
 
+  /** 停止内部定时器(优雅关闭用) */
+  stop(): void {
+    this.dedup.stop();
+  }
+
   /** 列出所有通道(脱敏) */
   listChannels(): NotifyChannelConfig[] {
     return listChannelConfigs(this.settings);

@@ -67,6 +67,48 @@ function parseQuickSearchInput(raw: string): ParsedInput {
   return { mode: 'file', query: s.trim() }
 }
 
+// 文件名/路径过滤索引（perf F-1.7）
+//
+// 原实现每次击键都对全量 files 做 `name.toLowerCase().includes(q) || path.toLowerCase().includes(q)`：
+// 5000 个文件就是 10000 次 toLowerCase() 分配 + 10000 次 includes，
+// 而击键是无防抖的（每个按键都跑一遍）。
+//
+// 改为：文件清单加载时一次性预计算小写副本，击键时只做 includes（零分配），
+// 再叠加 100ms 防抖把"连续打字"合并成一次过滤。
+export interface FileSearchIndexEntry {
+  entry: LibEntry
+  nameLower: string
+  pathLower: string
+}
+
+export function buildFileSearchIndex(files: LibEntry[]): FileSearchIndexEntry[] {
+  const out: FileSearchIndexEntry[] = new Array(files.length)
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]
+    out[i] = {
+      entry: f,
+      nameLower: String(f?.name || '').toLowerCase(),
+      pathLower: String(f?.path || '').toLowerCase(),
+    }
+  }
+  return out
+}
+
+/**
+ * 按查询串过滤文件清单（双向匹配：文件名或路径）。
+ * 索引由 buildFileSearchIndex 预计算小写副本，本函数不做任何字符串分配。
+ */
+export function filterFileIndex(index: FileSearchIndexEntry[], query: string): LibEntry[] {
+  const q = String(query || '').toLowerCase().trim()
+  if (!q) return index.map(item => item.entry)
+  const out: LibEntry[] = []
+  for (let i = 0; i < index.length; i++) {
+    const item = index[i]
+    if (item.nameLower.includes(q) || item.pathLower.includes(q)) out.push(item.entry)
+  }
+  return out
+}
+
 // Rust 全文搜索命令的返回项
 type RustSearchHit = { path: string; line: number; snippet: string }
 
@@ -85,6 +127,8 @@ export function createQuickSearch(deps: QuickSearchDeps) {
   let cancelBtn: HTMLButtonElement | null = null
 
   let files: LibEntry[] = []
+  // 文件名小写索引（perf F-1.7）：加载清单时构建一次，击键时零分配过滤
+  let fileIndex: FileSearchIndexEntry[] = []
   let rootAbs = ''
   let items: QuickSearchItem[] = []
   let selected = 0
@@ -93,6 +137,9 @@ export function createQuickSearch(deps: QuickSearchDeps) {
   let token = 0
   let lastMode: QuickSearchMode = 'file'
   let lastQuery = ''
+
+  // 输入防抖定时器（perf F-1.7）：连续击键只跑最后一次过滤
+  let filterTimer: number | null = null
 
   // 全文检索：两段式状态
   let fulltextHitPaths = new Set<string>() // absPath
@@ -126,6 +173,14 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     try { statusEl?.classList.add('hidden') } catch {}
   }
 
+  // 防抖过滤器立即结算（perf F-1.7）：
+  // 回车/方向键依赖当前已渲染的结果列表，若防抖尚未触发就必须先补一次渲染，
+  // 否则会出现"刚打完字立刻回车打开的是上一版结果"。
+  function flushPendingFilter() {
+    try { if (filterTimer != null) { clearTimeout(filterTimer); filterTimer = null } } catch {}
+    try { render() } catch {}
+  }
+
   function syncCloudBtn(mode: QuickSearchMode) {
     if (!cloudBtn) return
     const enable = mode === 'semantic'
@@ -141,16 +196,11 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     const parsed = parseQuickSearchInput(inputEl.value)
     syncCloudBtn(parsed.mode)
 
-    // 文件名/路径过滤：实时
+    // 文件名/路径过滤：实时（内部有 100ms 防抖，见 bindOnce 的 input 监听）
     if (parsed.mode === 'file') {
       hideStatus()
       const q = parsed.query.toLowerCase().trim()
-      let filtered = files
-      if (q) {
-        filtered = files.filter(
-          (f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q),
-        )
-      }
+      let filtered = filterFileIndex(fileIndex, q)
       filtered = filtered.slice(0, 20)
       items = filtered.map((f) => ({
         kind: 'file',
@@ -417,7 +467,19 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       selected = 0
       // 只要用户改了输入，就立刻取消正在进行的扫描/检索，避免后台白跑
       cancelSearch()
-      render()
+      // perf F-1.7：文件名过滤走 100ms 防抖 + 预计算小写索引。
+      // 击键频率远高于人眼阅读速度，无防抖时每个按键都要全量过滤一次文件表。
+      // 模式切换（file → :fulltext 等）需要立即反映提示文案，这里同步跑一次 render。
+      try { if (filterTimer != null) { clearTimeout(filterTimer); filterTimer = null } } catch {}
+      const mode = parseQuickSearchInput(inputEl?.value || '').mode
+      if (mode !== 'file') {
+        render()
+        return
+      }
+      filterTimer = window.setTimeout(() => {
+        filterTimer = null
+        render()
+      }, 100)
     })
 
     // “知识库”按钮不做开关：它只是语义模式的标签（避免“能开能关”制造假复杂度）
@@ -438,6 +500,11 @@ export function createQuickSearch(deps: QuickSearchDeps) {
 
     // 键盘导航
     inputEl?.addEventListener('keydown', (e) => {
+      // perf F-1.7：防抖可能尚未结算，先把待处理的过滤跑掉，
+      // 保证方向键/回车作用在"当前输入对应的结果"上。
+      if (filterTimer != null) {
+        flushPendingFilter()
+      }
       const nodes = resultsEl?.querySelectorAll('.quick-search-item') || []
       const parsed = parseQuickSearchInput(inputEl?.value || '')
 
@@ -515,6 +582,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
 
     cancelSearch()
     files = []
+    fileIndex = []
     rootAbs = ''
     items = []
     selected = 0
@@ -522,6 +590,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     lastQuery = ''
     fulltextHitPaths = new Set()
     fulltextFastStopped = false
+    try { if (filterTimer != null) { clearTimeout(filterTimer); filterTimer = null } } catch {}
 
     if (inputEl) inputEl.value = ''
     if (resultsEl) resultsEl.innerHTML = '<div class="quick-search-loading">加载中...</div>'
@@ -542,11 +611,14 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       files = await listAllFiles(root)
       filesCache = { root, at: Date.now(), files }
     }
+    // 预计算小写索引（perf F-1.7）：只在清单加载时做一次
+    fileIndex = buildFileSearchIndex(files)
     render()
   }
 
   function hide() {
     cancelSearch()
+    try { if (filterTimer != null) { clearTimeout(filterTimer); filterTimer = null } } catch {}
     panel?.classList.remove('show')
   }
 

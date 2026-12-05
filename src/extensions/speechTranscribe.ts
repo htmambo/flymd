@@ -3,6 +3,7 @@
 
 import { open } from '@tauri-apps/plugin-dialog'
 import { readFile } from '@tauri-apps/plugin-fs'
+import { invoke } from '@tauri-apps/api/core'
 import type { Store } from '@tauri-apps/plugin-store'
 import { addToPluginsMenu } from './pluginMenu'
 import { getHttpClient } from './runtime'
@@ -13,8 +14,27 @@ const FEATURE_ID = 'speech-transcribe'
 // 官方默认：走自带后端代理（部署在 site/ai/audio_proxy.php）
 const AUDIO_TRANSCRIBE_PROXY_URL = 'https://flymd.llingfei.com/ai/audio_proxy.php'
 
-// 软门槛 token（服务端同样是软门槛：别当鉴权）
-const FLYMD_CLIENT_TOKEN_SECRET = 'flymd-rolling-secret-v1'
+// 软门槛 token 的**密钥**不再随发行包分发。
+// 原因：打进 bundle 的常量对任何拿到安装包的人都是公开的，等于没有门槛；
+// 真正的门槛必须由服务端按部署环境注入。
+// 现在的取值路径：Rust 侧从环境变量读取后通过命令返回（建议命令名见下）。
+// 取不到 → 官方代理转写能力整体禁用（明确报错），不做静默降级。
+//
+// 建议的 Rust 侧接线（本次未实施，Rust 文件不在本任务的修改范围内）：
+//   #[tauri::command]
+//   fn flymd_env_secret(key: String) -> Option<String> {
+//       // 只允许白名单 key，且不做任何硬编码回退
+//       match key.as_str() {
+//           "FLYMD_CLIENT_TOKEN_SECRET" => std::env::var("FLYMD_CLIENT_TOKEN_SECRET").ok(),
+//           _ => None,
+//       }
+//   }
+//   // 并在 generate_handler! 中注册 flymd_env_secret
+// 前端调用：invoke('flymd_env_secret', { key: 'FLYMD_CLIENT_TOKEN_SECRET' })
+// 注意：新增命令后必须同步 src/extensions/pluginHost.ts 的
+// PLUGIN_INVOKE_DENYLIST / PLUGIN_INVOKE_PUBLIC_API（契约测试要求并集等于命令全表），
+// 建议归入 denylist（宿主内部命令，插件不可调用）。
+const CLIENT_TOKEN_ENV_KEY = 'FLYMD_CLIENT_TOKEN_SECRET'
 const FLYMD_CLIENT_TOKEN_WINDOW_SECONDS = 120
 
 const MANUAL_TRANSCRIBE_STORE_KEY = 'manual_transcribe'
@@ -365,9 +385,40 @@ function fnv1a32Hex(str: string): string {
   }
 }
 
-function buildRollingClientToken(): string {
+// 客户端 token 的密钥缓存：Rust 侧读环境变量后返回，进程内复用即可。
+// 取不到（命令未接线 / 环境变量未配置）时保持 null，官方代理转写能力禁用。
+let _clientTokenSecret: string | null = null
+let _clientTokenSecretLoaded = false
+
+/**
+ * 从宿主（Rust 侧）取客户端 token 密钥。
+ * 取不到就抛错：官方代理转写需要这个软门槛，缺失时宁可明确报错，
+ * 也不能把密钥写死在 bundle 里或悄悄跳过校验。
+ */
+async function getClientTokenSecret(): Promise<string> {
+  if (_clientTokenSecretLoaded && _clientTokenSecret) return _clientTokenSecret
+  let raw: unknown = null
+  try {
+    raw = await invoke('flymd_env_secret', { key: CLIENT_TOKEN_ENV_KEY })
+  } catch (e) {
+    throw new Error(
+      '客户端令牌未配置（宿主未能提供 FLYMD_CLIENT_TOKEN_SECRET），官方转写不可用：' +
+        String((e as any)?.message || e || ''),
+    )
+  }
+  const secret = String(raw ?? '').trim()
+  if (!secret) {
+    throw new Error('客户端令牌未配置（宿主未返回 FLYMD_CLIENT_TOKEN_SECRET），官方转写不可用')
+  }
+  _clientTokenSecret = secret
+  _clientTokenSecretLoaded = true
+  return secret
+}
+
+async function buildRollingClientToken(): Promise<string> {
+  const secret = await getClientTokenSecret()
   const slice = Math.floor(Date.now() / 1000 / FLYMD_CLIENT_TOKEN_WINDOW_SECONDS)
-  const base = `${FLYMD_CLIENT_TOKEN_SECRET}:${slice}:2pai`
+  const base = `${secret}:${slice}:2pai`
   const partA = fnv1a32Hex(base)
   const partB = fnv1a32Hex(`${base}:${slice % 97}`)
   return `flymd-${partA}${partB}`
@@ -661,7 +712,8 @@ async function transcribeAudioBlob(blob: Blob, name: string, mimeType: string): 
 
   const form = new FormData()
   form.append('file', file)
-  const headers: Record<string, string> = { 'X-Flymd-Token': buildRollingClientToken() }
+  // 令牌密钥来自宿主（Rust 侧读环境变量）；取不到就抛错，不做无令牌请求
+  const headers: Record<string, string> = { 'X-Flymd-Token': await buildRollingClientToken() }
 
   // 优先走 http 插件（绕开 CORS / 代理问题），失败回退 fetch
   let text = ''

@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "flymd"
-version = "2.2.2"
+version = "2.3.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",

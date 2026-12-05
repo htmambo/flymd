@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const mem = vi.hoisted(() => ({
   writes: [] as Array<{ path: string; data: unknown }>,
+  renames: [] as Array<{ from: string; to: string }>,
 }))
 
 const net = vi.hoisted(() => ({
@@ -27,6 +28,10 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
   readFile: async () => new Uint8Array(),
   readDir: async () => [],
   remove: async () => {},
+  // 安装链路用"暂存目录 → 改名切换"落盘，rename 必须存在（这里只做记账）
+  rename: async (from: string, to: string) => {
+    mem.renames.push({ from, to })
+  },
   exists: async () => false,
 }))
 
@@ -78,6 +83,8 @@ import { sha256Hex } from '../core/sha256'
 
 const APP_VERSION = '9.9.9'
 const PLUGINS_PREFIX = 'flymd/plugins/'
+// 安装链路先写暂存目录再改名切换（见 runtime.ts 的 promoteStagedDir）
+const STAGING_PREFIX = 'flymd/plugins/.staging-'
 const BASE = 'https://example.test/p/'
 const MAIN = 'console.log("ok")'
 const MAIN_HASH = sha256Hex(MAIN)
@@ -100,6 +107,7 @@ function route(manifest: unknown, main = MAIN) {
 
 beforeEach(() => {
   mem.writes.length = 0
+  mem.renames.length = 0
   net.routes.clear()
   net.calls.length = 0
 })
@@ -207,7 +215,7 @@ describe('安装完整性校验（SHA-256）', () => {
     })
     expect(rec.id).toBe('ok-plugin')
     expect(rec.mainSha256).toBe(MAIN_HASH)
-    expect(mem.writes.map((w) => w.path)).toContain(PLUGINS_PREFIX + 'ok-plugin/main.js')
+    expect(mem.writes.map((w) => w.path)).toContain(STAGING_PREFIX + 'ok-plugin/main.js')
   })
 
   it('主文件被篡改（摘要不匹配）时拒绝，且不写任何文件', async () => {
@@ -252,7 +260,7 @@ describe('安装完整性校验（SHA-256）', () => {
       store: makeStore(),
     })
     expect(rec.id).toBe('asset-ok')
-    expect(mem.writes.map((w) => w.path)).toContain(PLUGINS_PREFIX + 'asset-ok/logo.png')
+    expect(mem.writes.map((w) => w.path)).toContain(STAGING_PREFIX + 'asset-ok/logo.png')
   })
 
   it('资源摘要不匹配时中止安装：资源不落盘、插件不登记', async () => {
@@ -268,7 +276,7 @@ describe('安装完整性校验（SHA-256）', () => {
     await expect(
       installPluginFromGitCore(BASE, undefined, { appVersion: APP_VERSION, store }),
     ).rejects.toThrow(/资源 SHA-256 校验失败/)
-    expect(mem.writes.map((w) => w.path)).not.toContain(PLUGINS_PREFIX + 'asset-bad/logo.png')
+    expect(mem.writes.map((w) => w.path)).not.toContain(STAGING_PREFIX + 'asset-bad/logo.png')
     // 未写入 Store → 插件不会被激活，残留目录是惰性的
     expect(await store.get('plugins')).toBeUndefined()
   })

@@ -3,10 +3,19 @@
 
 import { history } from '@milkdown/plugin-history'
 import { logDebug } from '../../core/logger'
-import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs, stripEmptySvgSizeAttrs } from '../../core/mermaid'
+import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs } from '../../core/mermaid'
+import { buildSanitizedMermaidSvg } from '../../core/mermaidSanitize'
+import { sanitizePreviewWith } from '../../core/sanitize'
 import { isCodeContentClipped } from '../../ui/codeExpandClip'
 import { acquireEditLockAsync, bindEditLockEditor } from './editLock'
 import { attachOverlayError } from './overlayError'
+import {
+  buildLocalMathReparseTransaction,
+  findMathNodesInRange,
+  mathChangedRangeKey,
+  mathChangedRangePlugin,
+  restoreSelectionAfterReparse,
+} from './mathBlockReparse'
 import { Editor, rootCtx, defaultValueCtx, editorViewOptionsCtx, editorViewCtx, commandsCtx, remarkStringifyOptionsCtx, parserCtx, prosePluginsCtx } from '@milkdown/core'
 import { TextSelection, type Command } from '@milkdown/prose/state'
 import { DOMParser as ProseDOMParser } from '@milkdown/prose/model'
@@ -55,9 +64,10 @@ let _lastMd = ''
 // 上次已通过 _onChange 通知外层的序列化结果；null = 本次 enable 尚未通知过。
 // 序列化值不变的事务（属性类/格式化抵消）跳过下游 _onChange（textarea 全量写 + 行号 O(n) diff 空跑）。
 let _lastNotifiedMd: string | null = null
-// 最新文档对象的"原始序列化"（未经本文件后处理管线）：供 math reparse 定时器免重复全文
-// 序列化复用；新鲜度由"文档对象引用相等"判定，引用不等一律回退 getMarkdown（防陈旧串
-// replaceAll 覆盖新编辑）。enable 时双双置 null。
+// 最新文档对象的"原始序列化"（未经本文件后处理管线）与对应文档对象引用：
+// 两者成对捕获（C3 配对），供 math reparse 定时器做新鲜度判定；
+// 引用相等即说明缓存串对应当前文档，引用不等则退化为按文档实况判断，
+// 防陈旧串覆盖新编辑。enable 时双双置 null。
 let _lastRawSerializedMd: string | null = null
 let _lastRawSerializedDoc: unknown = null
 let _imgObserver: MutationObserver | null = null
@@ -633,7 +643,7 @@ export async function enableWysiwygV2(root: HTMLElement, initialMd: string, onCh
       ctx.set(editorViewOptionsCtx, { editable: () => true })
       // 文档边界插件（首块上方逃逸 + 末尾空段落）：直接注入 prose 插件列表。
       // 不走 .use($prose(...)) —— 其 SchemaReady 异步加载链路在本接入方式下会静默不生效。
-      ctx.update(prosePluginsCtx, (ps) => [...ps, contentRootClassPlugin, docBoundaryEscapePlugin, trailingParagraphPlugin, codeExpandDecorationPlugin, codeBlockJumpPlugin])
+      ctx.update(prosePluginsCtx, (ps) => [...ps, contentRootClassPlugin, docBoundaryEscapePlugin, trailingParagraphPlugin, codeExpandDecorationPlugin, codeBlockJumpPlugin, mathChangedRangePlugin])
       // 配置上传：接入现有图床上传逻辑，同时允许从 HTML 粘贴的文件触发上传
       try {
         ctx.update(uploadConfig.key, (prev) => ({
@@ -860,9 +870,12 @@ export async function enableWysiwygV2(root: HTMLElement, initialMd: string, onCh
                 try {
                   let safe = html
                   try {
+                    // 安全整改 F-1.4：改用项目自己的 PREVIEW_SANITIZE_CONFIG，
+                    // 而不是 DOMPurify 默认配置（默认放行 style 属性与 form/input，
+                    // 与预览侧策略不一致）。
                     const mod: any = await import('dompurify')
                     const DOMPurify = mod?.default || mod
-                    safe = DOMPurify.sanitize(html)
+                    safe = sanitizePreviewWith(DOMPurify, html)
                   } catch {}
                   const rewriter = (window as any).flymdRewriteHtmlImages
                   const rewritten = typeof rewriter === 'function'
@@ -921,9 +934,6 @@ export async function enableWysiwygV2(root: HTMLElement, initialMd: string, onCh
       // 注：ListenerManager 上原方法名是 'updated'，原代码误写为 'docChanged'
       // （老版本 listener API 曾有同名方法，新版本已合并到 updated）
       lm.updated((_ctx) => {
-        // 临时诊断（perf 批次 H4）：同步失控循环无法被异步 logger 观测，
-        // console.error 直写进程 stderr 可在同步块内实时落盘
-        try { (window as any).__flymdTxDiag = ((window as any).__flymdTxDiag || 0) + 1; console.error('[tx-diag] updated', (window as any).__flymdTxDiag) } catch {}
         if (_suppressInitialUpdate) return
         // 捕获当前文档对象引用（C3）：与 markdownUpdated 的原始序列化配对，
         // 供 reparse 定时器做新鲜度判定；两处各捕获一次，先后顺序无关
@@ -2299,9 +2309,9 @@ async function renderMermaidInto(el: HTMLDivElement, code: string) {
     const { svg } = await mermaid.render(id, code || '')
     // 包装为带工具条的容器
     el.innerHTML = ''
-    const wrap = document.createElement('div')
-    wrap.innerHTML = stripEmptySvgSizeAttrs(svg)
-    const svgEl = wrap.firstElementChild as SVGElement | null
+    // 安全整改 F-1.3：与阅读模式 / 所见模式插件共用同一个消毒 helper，
+    // 剔除 mermaid 自身放行的 foreignObject。
+    const svgEl = await buildSanitizedMermaidSvg(svg)
     if (svgEl) {
       const fig = document.createElement('div')
       fig.className = 'mmd-figure'
@@ -2364,50 +2374,57 @@ function showOverlayError(wrap: HTMLElement, err: unknown): void {
     h.setError(err)
   } catch {}
 }
+/**
+ * 块级公式的局部重解析（perf F-1.2）。
+ *
+ * 旧实现（已移除）：延迟 240ms 后取全文 Markdown，若含 `$$...$$` 就
+ * `replaceAll(全文)` —— 用 tr.replace(0, docSize) 重建**整篇**文档。
+ * 后果：
+ *   - 含块级公式的文档里编辑**任何**内容都会触发（含与公式无关的段落）
+ *   - 旧光标被映射到文档尾 → 用户看到"光标瞬间跳到底部"
+ *   - undo 粒度被放大成"整篇文档替换"
+ *
+ * 新实现：按事务的 changed range 定位 math 节点，只对该节点做局部 replaceWith。
+ *   - 事务未触及公式 → 直接跳过，不做任何序列化/派发
+ *   - 事务触及公式 → 只替换那一个 math 节点（单步事务，选区由 PM 正常映射）
+ *
+ * 不变量保持：
+ *   - _lastRawSerializedDoc / _lastRawSerializedMd 的"配对新鲜度"判定依旧存在
+ *     （markdownUpdated 与 updated 各自捕获，见上面的 C3 注释）。旧实现依赖它来
+ *     避免"用陈旧串覆盖新编辑"；新实现根本不使用序列化串来重放文档，因此该风险
+ *     从根上消失 —— 但配对字段仍按原语义维护，供其它消费方使用。
+ *   - _mathEditingActive（浮层源码编辑期间）依旧禁止重解析。
+ *   - updateMilkdownMathFromDom 的既有语义不变（它自己写 attrs.value）。
+ */
 function scheduleMathBlockReparse() {
   if (_mathEditingActive) return // 浮层打开中:禁止 reparse
   try { if (_mathReparseTimer != null) { clearTimeout(_mathReparseTimer); _mathReparseTimer = null } } catch {}
-  _mathReparseTimer = window.setTimeout(async () => {
+  _mathReparseTimer = window.setTimeout(() => {
+    _mathReparseTimer = null
     if (_mathEditingActive) return // 浮层打开中:再次检查
     try {
-      // C3（P0-9 子集）：若当前文档对象与最后一次序列化时的文档对象是同一引用，
-      // 直接复用其原始序列化串，省去每次 reparse 的全文 getMarkdown（async action +
-      // remark 全文序列化）；引用不等（期间存在未经管线的变更）则回退原路径，绝不
-      // 用陈旧串 replaceAll 覆盖新编辑。
-      const mdNow = await (async () => {
-        try {
-          const v = (_editor as any)?.ctx?.get?.(editorViewCtx)
-          if (v?.state?.doc && _lastRawSerializedDoc === v.state.doc && typeof _lastRawSerializedMd === 'string') {
-            return _lastRawSerializedMd
-          }
-        } catch {}
-        return String(await (_editor as any).action(getMarkdown()) || '')
-      })()
-      const current = stripStrongBoundaryGuard(String(mdNow || ''))
-      if (/\$\$[\s\S]*?\$\$/m.test(current)) {
-        // replaceAll 会用 tr.replace(0, docSize, ...) 重建整篇文档,旧光标被映射到
-        // 文档尾(且不带 scrollIntoView)。在含块级公式的文档里编辑任何内容都会触发,
-        // 表现为光标瞬间跳到底部。这里先存光标,replace 后再就近恢复。
-        const viewBefore: any = (_editor as any)?.ctx?.get?.(editorViewCtx)
-        const hadFocus = !!viewBefore?.hasFocus?.()
-        const savedFrom: number | undefined = viewBefore?.state?.selection?.from
-        const savedTo: number | undefined = viewBefore?.state?.selection?.to
-        await (_editor as any).action(replaceAll(guardStrongBoundaryForCommonMark(current)))
-        if (hadFocus && typeof savedFrom === 'number') {
-          try {
-            const viewAfter: any = (_editor as any)?.ctx?.get?.(editorViewCtx)
-            const size = viewAfter.state.doc.content.size
-            const from = Math.max(0, Math.min(savedFrom, size))
-            const to = Math.max(0, Math.min(typeof savedTo === 'number' ? savedTo : savedFrom, size))
-            const sel = TextSelection.between(
-              viewAfter.state.doc.resolve(from),
-              viewAfter.state.doc.resolve(to)
-            )
-            viewAfter.dispatch(viewAfter.state.tr.setSelection(sel).scrollIntoView())
-            viewAfter.focus()
-          } catch {}
-        }
+      const view: any = (_editor as any)?.ctx?.get?.(editorViewCtx)
+      const state: any = view?.state
+      const doc: any = state?.doc
+      if (!view || !state || !doc) return
+      // C3（P0-9 子集）配对新鲜度判定（语义保留）：
+      // _lastRawSerializedMd 与 _lastRawSerializedDoc 仍由 lm.updated / lm.markdownUpdated
+      // 成对捕获，二者配对成立时（引用相等）说明缓存串确实对应当前文档。
+      // 这里用它做一次**零成本**的快速筛：缓存串里根本没有块级公式 → 本次无需公式处理。
+      // 引用不等（期间存在未经管线的变更）时不使用缓存串，退化为按当前文档实况判断，
+      // 绝不用陈旧串覆盖新编辑。
+      if (_lastRawSerializedDoc === doc && typeof _lastRawSerializedMd === 'string') {
+        if (!_lastRawSerializedMd.includes('$$')) return
       }
+      // 取最近一次文档改动的事务范围；没有改动范围 → 无需重解析
+      const range: any = mathChangedRangeKey.getState(state) ?? null
+      if (!range) return
+      const hits = findMathNodesInRange(doc, range.from, range.to)
+      if (!hits.length) return // 本次改动没碰到任何公式节点 → 直接跳过
+      const tr = buildLocalMathReparseTransaction(state, hits)
+      if (!tr) return // 没有需要重建的节点 → 不派发空事务
+      restoreSelectionAfterReparse(tr)
+      view.dispatch(tr)
     } catch {}
   }, 240)
 }

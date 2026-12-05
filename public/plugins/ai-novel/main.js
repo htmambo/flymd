@@ -5164,12 +5164,12 @@ async function openSettingsDialog(ctx) {
         throw new Error(t('当前环境不支持删除目录', 'Delete is not supported in this environment'))
       }
 
-      const p = await ain_backup_get_paths(ctx, cfg, inf)
-      const dirAbs = joinFsPath(p.projectBackupRootAbs, snapId)
-      idxBkOut.textContent = t('删除中…', 'Deleting...')
-      await ctx.invoke('force_remove_path', { path: dirAbs })
-      ctx.ui.notice(t('已删除备份：', 'Deleted: ') + snapId, 'ok', 1800)
-      await refreshIdxBackupStatus()
+      // 宿主已把任意递归删除（force_remove_path）收归内部命令：插件不得调用。
+      // 删除的可信根由宿主侧决定，插件只能给出明确指引，不能绕过。
+      throw new Error(t(
+        '当前版本已禁用插件内目录删除（该能力已收归宿主内部命令），请在文件管理器中手动删除该目录',
+        'Directory deletion from plugins is disabled in this version; please delete the folder manually',
+      ))
     } catch (e) {
       const msg = t('删除失败：', 'Delete failed: ') + (e && e.message ? e.message : String(e))
       idxBkOut.textContent = msg
@@ -15082,18 +15082,13 @@ async function openProjectManagerDialog(ctx) {
       ctx.ui.notice(t('当前环境不支持删除目录', 'Delete is not supported'), 'err', 2400)
       return
     }
-    try {
-      await ctx.invoke('force_remove_path', { path: it.projectAbs })
-      cfg = await loadCfg(ctx)
-      if (String(cfg.currentProjectRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') === it.projectRel) {
-        await saveCfg(ctx, { currentProjectRel: '' })
-      }
-      out.textContent = t('已删除项目：', 'Deleted: ') + it.projectRel
-      ctx.ui.notice(t('已弃坑并删除项目', 'Project deleted'), 'ok', 1800)
-      await refresh()
-    } catch (e) {
-      ctx.ui.notice(t('删除失败：', 'Delete failed: ') + (e && e.message ? e.message : String(e)), 'err', 2600)
-    }
+    // 宿主已把任意递归删除（force_remove_path）收归内部命令：插件不得调用。
+    // 删除的可信根由宿主侧决定，插件只能给出明确指引，不能绕过。
+    ctx.ui.notice(t(
+      '当前版本已禁用插件内目录删除（该能力已收归宿主内部命令），请在文件管理器中手动删除该项目目录',
+      'Directory deletion from plugins is disabled in this version; please delete the project folder manually',
+    ), 'err', 3200)
+    out.textContent = t('未删除项目：', 'Project not deleted: ') + it.projectRel
   }
 
   await refresh()

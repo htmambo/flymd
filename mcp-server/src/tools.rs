@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use crate::library::Library;
+use crate::library::{read_note_for_scan, Library, SkippedNote};
 use crate::parse;
 
 /// 单次 `tools/call` 的结果上限，避免把客户端上下文一次打爆。
@@ -17,6 +17,51 @@ const MAX_OUTPUT_CHARS: usize = 120_000;
 
 /// 单次写入的内容上限（1 MB）。
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
+/// 批量扫描时被跳过的文件——**必须让调用方看见**，不能静默丢弃。
+///
+/// 跳过原因有两类：
+/// - 文件超过单篇读取上限（与 `read_note` 同一个上限）
+/// - 文件读取失败（权限、非 UTF-8 等）
+///
+/// 静默跳过会让 AI 误以为「库里没有这条内容」，所以结果末尾会附一条提示。
+#[derive(Debug, Default)]
+struct Skipped {
+    items: Vec<SkippedNote>,
+}
+
+impl Skipped {
+    fn push(&mut self, path: &str, reason: &str) {
+        self.items.push(SkippedNote {
+            path: path.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// 生成结果末尾的可见提示（最多列出 10 个路径，其余只报数量）。
+    fn notice(&self) -> String {
+        if self.items.is_empty() {
+            return String::new();
+        }
+        const MAX_SHOWN: usize = 10;
+        let shown: Vec<String> = self
+            .items
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|s| format!("{}（{}）", s.path, s.reason))
+            .collect();
+        let mut out = format!("（已跳过 {} 个文件：{}", self.items.len(), shown.join("、"));
+        if self.items.len() > MAX_SHOWN {
+            out.push_str(&format!(" 等 {} 个", self.items.len()));
+        }
+        out.push('）');
+        out
+    }
+}
 
 /// `tools/list` 返回的工具清单。
 pub fn list() -> Value {
@@ -362,16 +407,42 @@ fn search(args: &Value, lib: &Library) -> Result<String, String> {
 
     let mut hits: Vec<String> = Vec::new();
     let mut total = 0usize;
+    let mut skipped = Skipped::default();
     for note in lib.notes() {
-        let content = match std::fs::read_to_string(&note.abs) {
+        // 与 read_note 同一个体积上限：超大文件直接跳过，不读进内存。
+        let content = match read_note_for_scan(&note) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(reason) => {
+                skipped.push(&note.rel, &reason);
+                continue;
+            }
         };
-        for (i, line) in content.lines().enumerate() {
+        // 大小写不敏感的字面匹配：整篇内容只小写一次，
+        // 再按行切开——逐行 to_lowercase() 会给每一行分配一个新 String
+        // （10 万行的文件就是 10 万次分配）。
+        //
+        // 语义等价性：`str::to_lowercase` 的希腊语 final sigma 规则
+        // 依赖上下文，但行边界（'\n'）会切断上下文，因此
+        // 「整篇小写后切行」与「逐行小写」结果一致（已用随机串验证）。
+        //
+        // 小写不会增删换行符，所以两边的行数一一对应。
+        let lowered: Option<String> = match &matcher {
+            Matcher::Literal { ignore_case, .. } if *ignore_case => Some(content.to_lowercase()),
+            _ => None,
+        };
+        // 原行（小写后）与原文一一对应地配对遍历。
+        let lines: Box<dyn Iterator<Item = (&str, &str)>> = match &lowered {
+            Some(low) => Box::new(content.lines().zip(low.lines())),
+            None => Box::new(content.lines().map(|l| (l, l))),
+        };
+        for (i, (line, low_line)) in lines.enumerate() {
             let matched = match &matcher {
-                Matcher::Literal { needle, ignore_case } => {
+                Matcher::Literal {
+                    needle,
+                    ignore_case,
+                } => {
                     if *ignore_case {
-                        line.to_lowercase().contains(needle.as_str())
+                        low_line.contains(needle.as_str())
                     } else {
                         line.contains(needle.as_str())
                     }
@@ -387,12 +458,22 @@ fn search(args: &Value, lib: &Library) -> Result<String, String> {
             }
         }
     }
-    if total == 0 {
-        return Ok(format!("没有匹配 “{query}” 的内容。"));
-    }
-    let mut out = format!("命中 {total} 处，显示 {} 处：\n{}", hits.len(), hits.join("\n"));
-    if total > hits.len() {
-        out.push_str(&format!("\n…（共 {total} 处命中，已截断）"));
+    let mut out = if total == 0 {
+        format!("没有匹配 “{query}” 的内容。")
+    } else {
+        let mut s = format!(
+            "命中 {total} 处，显示 {} 处：\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
+        if total > hits.len() {
+            s.push_str(&format!("\n…（共 {total} 处命中，已截断）"));
+        }
+        s
+    };
+    if !skipped.is_empty() {
+        out.push('\n');
+        out.push_str(&skipped.notice());
     }
     Ok(out)
 }
@@ -415,63 +496,98 @@ fn list_tasks(args: &Value, lib: &Library) -> Result<String, String> {
     let include_done = arg_bool(args, "include_done", false);
     let path = arg_str(args, "path");
 
-    let targets: Vec<(String, std::path::PathBuf)> = match &path {
-        Some(p) => {
-            let abs = lib.resolve_relative(p)?;
-            vec![(p.clone(), abs)]
-        }
-        None => lib.notes().into_iter().map(|n| (n.rel, n.abs)).collect(),
-    };
-
     let mut lines = Vec::new();
     let mut total = 0usize;
     let mut done = 0usize;
-    for (rel, abs) in targets {
-        let content = match std::fs::read_to_string(&abs) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for t in parse::extract_tasks(&content) {
-            if t.done {
-                done += 1;
-                if !include_done {
-                    continue;
+    let mut skipped = Skipped::default();
+
+    match &path {
+        // 指定单篇：与 read_note 走同一条路——体积上限由 read_note 负责
+        // （超限直接报错，不静默返回空清单）。
+        Some(p) => {
+            let content = lib.read_note(p)?;
+            for t in parse::extract_tasks(&content) {
+                if t.done {
+                    done += 1;
+                    if !include_done {
+                        continue;
+                    }
+                }
+                total += 1;
+                let mark = if t.done { "x" } else { " " };
+                lines.push(format!("- [{mark}] {} ({p}:{})", t.text, t.line));
+            }
+        }
+        // 全库扫描：与 read_note 同一个体积上限，超大文件跳过并**可见**。
+        None => {
+            for note in lib.notes() {
+                let content = match read_note_for_scan(&note) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        skipped.push(&note.rel, &reason);
+                        continue;
+                    }
+                };
+                for t in parse::extract_tasks(&content) {
+                    if t.done {
+                        done += 1;
+                        if !include_done {
+                            continue;
+                        }
+                    }
+                    total += 1;
+                    let mark = if t.done { "x" } else { " " };
+                    lines.push(format!("- [{mark}] {} ({}:{})", t.text, note.rel, t.line));
                 }
             }
-            total += 1;
-            let mark = if t.done { "x" } else { " " };
-            lines.push(format!("- [{mark}] {} ({rel}:{})", t.text, t.line));
         }
     }
-    if lines.is_empty() {
-        return Ok(if include_done {
+
+    let mut out = if lines.is_empty() {
+        if include_done {
             "没有待办项。".to_string()
         } else {
             format!("没有未完成待办（共 {done} 个已完成项已隐藏）。")
-        });
-    }
-    let header = match &path {
-        Some(p) => format!("{p} 的待办："),
-        None => format!("全库待办（未完成 {total} 个）："),
+        }
+    } else {
+        let header = match &path {
+            Some(p) => format!("{p} 的待办："),
+            None => format!("全库待办（未完成 {total} 个）："),
+        };
+        format!("{header}\n{}", lines.join("\n"))
     };
-    Ok(format!("{header}\n{}", lines.join("\n")))
+    if !skipped.is_empty() {
+        out.push('\n');
+        out.push_str(&skipped.notice());
+    }
+    Ok(out)
 }
 
 fn get_backlinks(args: &Value, lib: &Library) -> Result<String, String> {
     let path = arg_str(args, "path").ok_or("缺少参数 path")?;
-    let links = lib.backlinks(&path);
-    if links.is_empty() {
-        return Ok(format!("没有笔记通过 [[链接]] 指向 {path}。"));
+    let result = lib.backlinks(&path);
+    let mut out = if result.links.is_empty() {
+        format!("没有笔记通过 [[链接]] 指向 {path}。")
+    } else {
+        let lines: Vec<String> = result
+            .links
+            .iter()
+            .map(|(rel, line, text)| format!("- {rel}:{line}  {text}"))
+            .collect();
+        format!(
+            "{} 处链接指向 {path}：\n{}",
+            result.links.len(),
+            lines.join("\n")
+        )
+    };
+    let skipped = Skipped {
+        items: result.skipped,
+    };
+    if !skipped.is_empty() {
+        out.push('\n');
+        out.push_str(&skipped.notice());
     }
-    let lines: Vec<String> = links
-        .iter()
-        .map(|(rel, line, text)| format!("- {rel}:{line}  {text}"))
-        .collect();
-    Ok(format!(
-        "{} 处链接指向 {path}：\n{}",
-        links.len(),
-        lines.join("\n")
-    ))
+    Ok(out)
 }
 
 /// 预览写入产生的差异：不写盘、不产生快照。
@@ -739,6 +855,72 @@ mod tests {
         let lib = setup("backlink");
         let out = call("get_backlinks", &json!({"path": "a.md"}), &lib).unwrap();
         assert!(out.contains("b.md"));
+    }
+
+    // ── M-1.2：批量扫描统一套用体积上限，跳过必须可见 ──────────────────
+
+    /// 造一个含超大文件的测试库（超大文件 4 MB + 1 字节）。
+    fn setup_with_big_file(tag: &str) -> Library {
+        let lib = setup(tag);
+        let big = vec![b'x'; (crate::library::MAX_NOTE_BYTES + 1) as usize];
+        std::fs::write(lib.root().join("big.md"), &big).unwrap();
+        lib
+    }
+
+    #[test]
+    fn search_超大文件被跳过且结果里可见() {
+        let lib = setup_with_big_file("search-big");
+        let out = call("search", &json!({"query": "标题A"}), &lib).unwrap();
+        assert!(out.contains("a.md:1"), "正常文件仍应命中: {out}");
+        assert!(
+            out.contains("big.md") && out.contains("已跳过"),
+            "超大文件的跳过必须在结果里可见: {out}"
+        );
+        assert!(
+            out.contains("体积上限"),
+            "跳过原因应说明体积上限: {out}"
+        );
+    }
+
+    #[test]
+    fn list_tasks_超大文件被跳过且结果里可见() {
+        let lib = setup_with_big_file("tasks-big");
+        let out = call("list_tasks", &json!({}), &lib).unwrap();
+        assert!(out.contains("待办甲"), "正常文件的待办仍应列出: {out}");
+        assert!(
+            out.contains("big.md") && out.contains("已跳过"),
+            "超大文件的跳过必须在结果里可见: {out}"
+        );
+    }
+
+    #[test]
+    fn get_backlinks_超大文件被跳过且结果里可见() {
+        let lib = setup_with_big_file("backlink-big");
+        let out = call("get_backlinks", &json!({"path": "a.md"}), &lib).unwrap();
+        assert!(out.contains("b.md"), "正常文件的反链仍应列出: {out}");
+        assert!(
+            out.contains("big.md") && out.contains("已跳过"),
+            "超大文件的跳过必须在结果里可见: {out}"
+        );
+    }
+
+    #[test]
+    fn list_tasks_指定单篇时超限直接报错() {
+        let lib = setup_with_big_file("tasks-big-one");
+        let err = call("list_tasks", &json!({"path": "big.md"}), &lib)
+            .expect_err("指定单篇时超限应报错，而不是静默返回空清单");
+        assert!(err.contains("上限"), "错误信息应说明上限，实际: {err}");
+    }
+
+    #[test]
+    fn read_note_与批量扫描_共用同一个体积上限() {
+        let lib = setup_with_big_file("limit-shared");
+        // 单篇读取报错
+        let err = call("read_note", &json!({"path": "big.md"}), &lib).unwrap_err();
+        assert!(err.contains("上限"), "单篇读取应报上限: {err}");
+        // 批量扫描跳过且可见
+        let out = call("search", &json!({"query": "x"}), &lib).unwrap();
+        assert!(out.contains("已跳过"), "批量扫描应跳过并说明: {out}");
     }
 
     #[test]

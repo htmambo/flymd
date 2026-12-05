@@ -2,15 +2,26 @@
 // 为随包插件生成 manifest.integrity 与 index.json 的 install.sha256。
 //
 // 用法：
-//   node scripts/gen-plugin-integrity.mjs           # 生成/更新（幂等）
-//   node scripts/gen-plugin-integrity.mjs --check   # 只校验并报告，不写文件；有问题时退出码 1
+//   node scripts/gen-plugin-integrity.mjs                       # 生成/更新（幂等）
+//   node scripts/gen-plugin-integrity.mjs --check               # 只校验并报告，不写文件；有问题时退出码 1
+//   node scripts/gen-plugin-integrity.mjs --fetch-external      # 额外抓取"外部仓库条目"的主文件摘要并写回 index.json
 //
 // 摘要口径与 src/extensions/runtime.ts 的安装校验一致：主文件与资源都按二进制抓取，
 // 对**原始字节**求 SHA-256，因此与 `shasum -a 256 <file>` 完全一致，
 // BOM / 换行风格 / 编码都不影响摘要。
 //
-// index.json 只为"指向本仓库 public/plugins/<dir>/manifest.json"的条目钉死
-// install.sha256（主文件摘要）；外部仓库条目无法在本地验证，一律不写。
+// index.json 为"指向本仓库 public/plugins/<dir>/manifest.json"的条目钉死
+// install.sha256（主文件摘要）；外部仓库条目的摘要用 --fetch-external 抓取当前上游
+// 字节计算并写回（推导规则与 runtime.ts 的 installPluginFromGit 完全一致）。
+//
+// ⚠️ 安全前提：**索引尚未签名**（PKI 签名不在当前范围）。
+// 因此"钉死摘要"的安全性完全依赖 **索引本身可信**——谁能让用户拿到这份索引，
+// 谁就能改掉摘要。把索引放到可被篡改的渠道（如可变分支）上，等于放弃这层校验。
+// 上游内容变更属于**预期的失败**：需要索引维护者更新摘要后才能放行，
+// 绝不允许回退到"无摘要也放行"。
+//
+// 外部条目摘要会随上游内容漂移：运行 --fetch-external 重新抓取并更新，
+// 更新后请一并 review 摘要变化（内容变了就是变了）。
 
 import { readFileSync, writeFileSync, readdirSync, existsSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -21,6 +32,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const PLUGINS_DIR = join(ROOT, 'public', 'plugins')
 const INDEX_PATH = join(ROOT, 'index.json')
 const CHECK_ONLY = process.argv.includes('--check')
+const FETCH_EXTERNAL = process.argv.includes('--fetch-external')
 const TODAY = new Date().toISOString().slice(0, 10) + 'T00:00:00Z'
 
 const problems = []
@@ -41,6 +53,53 @@ function sameIntegrity(a, b) {
   const kb = Object.keys(b).sort()
   if (ka.length !== kb.length) return false
   return ka.every((k, i) => k === kb[i] && String(a[k]) === String(b[k]))
+}
+
+// ===== 与 src/extensions/runtime.ts / pluginPath.ts 保持一致的推导规则 =====
+//
+// 这里刻意复制而不是 import：脚本是纯 Node（.mjs），不能直接吃 TS 源码。
+// 规则一旦漂移，钉死摘要就会对不上实际下载的字节，安装会在校验步骤失败。
+
+/** 对应 runtime.ts 的 parseRepoInput：ref → manifestUrl。 */
+function parseRepoInput(inputRaw) {
+  const input = String(inputRaw || '').trim()
+  if (!input) return null
+  if (/^https:\/\//i.test(input)) {
+    let u = input
+    if (!/manifest\.json$/i.test(u)) {
+      if (!u.endsWith('/')) u += '/'
+      u += 'manifest.json'
+    }
+    return { type: 'https', manifestUrl: u }
+  }
+  const m = input.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:@([A-Za-z0-9_.\/-]+))?$/)
+  if (m) {
+    const branch = m[3] || 'main'
+    const base = `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${branch}/`
+    return { type: 'github', manifestUrl: base + 'manifest.json' }
+  }
+  return null
+}
+
+/** 对应 pluginPath.ts 的 sanitizePluginRelPath：只做路径段净化，不做 id 校验。 */
+function sanitizeRelPath(raw, fallback = 'main.js') {
+  const input = String(raw ?? '').trim().replace(/\\/g, '/')
+  if (!input) return fallback
+  const parts = input.split('/').filter((p) => p.length > 0)
+  if (!parts.length) return fallback
+  for (const part of parts) {
+    if (
+      part === '.' ||
+      part === '..' ||
+      part.includes(':') ||
+      part.includes('\0') ||
+      /[\x00-\x1f<>"|?*#]/.test(part) ||
+      /%2e|%2f/i.test(part)
+    ) {
+      throw new Error(`非法相对路径: ${input}`)
+    }
+  }
+  return parts.join('/')
 }
 
 /**
@@ -177,6 +236,84 @@ if (indexJson && Array.isArray(indexJson.items)) {
     install.sha256 = expected
     touched = true
     changes.push({ file: 'index.json', kind: `sha256:${item.id}` })
+  }
+  if (touched) {
+    indexJson.updatedAt = TODAY
+    const next = JSON.stringify(indexJson, null, 2) + '\n'
+    if (next !== indexText) {
+      if (!CHECK_ONLY) writeFileSync(INDEX_PATH, next)
+    }
+  }
+}
+
+// ===== 外部仓库条目：抓取当前上游主文件并钉死摘要 =====
+//
+// 推导规则必须与 src/extensions/runtime.ts 的 installPluginFromGitCore 完全一致：
+//   1) parseRepoInput(ref) → manifestUrl
+//   2) mainRel = sanitizePluginRelPath(manifest.main, 'main.js')
+//   3) mainUrl = manifestUrl.replace(/manifest\.json$/i, '') + mainRel
+// 自造 URL 规则会让钉死摘要对不上实际下载的字节，安装直接失败。
+//
+// 抓取失败时**保留原样并报告**，绝不写猜测的摘要。
+if (FETCH_EXTERNAL && indexJson && Array.isArray(indexJson.items)) {
+  let touched = false
+  for (const item of indexJson.items) {
+    const install = item && item.install
+    const ref = install && typeof install.ref === 'string' ? install.ref : ''
+    if (!ref) continue
+    // 随包插件条目由上面的本地流程处理
+    if (/\/public\/plugins\/[^/]+\/manifest\.json$/.test(ref)) continue
+
+    try {
+      const parsed = parseRepoInput(ref)
+      if (!parsed) {
+        problems.push(`外部条目 ref 无法解析（保持原样）: ${item.id} -> ${ref}`)
+        continue
+      }
+      const manifestRes = await fetch(parsed.manifestUrl)
+      if (!manifestRes.ok) {
+        problems.push(`外部条目 manifest 抓取失败 HTTP ${manifestRes.status}（保持原样）: ${item.id}`)
+        continue
+      }
+      const manifestText = await manifestRes.text()
+      let manifest
+      try {
+        manifest = JSON.parse(manifestText)
+      } catch (e) {
+        problems.push(`外部条目 manifest 解析失败（保持原样）: ${item.id}: ${e.message}`)
+        continue
+      }
+      const mainRel = sanitizeRelPath(manifest && manifest.main, 'main.js')
+      const mainUrl = parsed.manifestUrl.replace(/manifest\.json$/i, '') + mainRel
+      if (!/^https:\/\//i.test(mainUrl)) {
+        problems.push(`外部条目主文件地址非 HTTPS（保持原样）: ${item.id} -> ${mainUrl}`)
+        continue
+      }
+      const mainRes = await fetch(mainUrl)
+      if (!mainRes.ok) {
+        problems.push(`外部条目主文件抓取失败 HTTP ${mainRes.status}（保持原样）: ${item.id} -> ${mainUrl}`)
+        continue
+      }
+      const bytes = new Uint8Array(await mainRes.arrayBuffer())
+      const digest = sha256Hex(bytes)
+      if (install.sha256 !== digest) {
+        if (install.sha256 != null) {
+          notes.push(`外部条目 sha256 与当前上游不一致，已更新: ${item.id} (${mainUrl})`)
+        }
+        install.sha256 = digest
+        touched = true
+        changes.push({ file: 'index.json', kind: `external-sha256:${item.id}` })
+      }
+      // 与 manifest 自声明的 integrity 交叉核对：两者不一致说明上游自身有问题，
+      // 钉死值必须以**实际字节**为准（安装时 runtime 会拒绝冲突的组合）。
+      const declared = manifest && manifest.integrity ? manifest.integrity[mainRel] : null
+      if (typeof declared === 'string' && declared.toLowerCase() !== digest) {
+        notes.push(`外部条目 manifest 自声明 integrity 与实际字节不一致（以实际字节为准）: ${item.id}`)
+      }
+      console.error(`[external] ${item.id} ${mainUrl} ${digest}`)
+    } catch (e) {
+      problems.push(`外部条目抓取异常（保持原样）: ${item.id}: ${e && e.message ? e.message : e}`)
+    }
   }
   if (touched) {
     indexJson.updatedAt = TODAY

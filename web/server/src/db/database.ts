@@ -8,7 +8,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { env } from "../config/env.js";
 import { runMigrations } from "./migrations.js";
-import { hashPassword, newToken, hashToken, tokenExpiresAt, verifyPassword } from "../utils/crypto.js";
+import { hashPassword, hashPasswordAsync, newToken, hashToken, tokenExpiresAt, verifyPassword, verifyPasswordAsync } from "../utils/crypto.js";
 import type { PublicUser, UserRole, UserStatus, AdminOverview } from "../types/auth.js";
 import type { Setting, SettingCategory, SettingVisibility } from "../types/settings.js";
 
@@ -28,6 +28,9 @@ type DbSession = {
   user_id: string;
   expires_at: number;
   created_at: number;
+  kind: string | null;
+  revoked_at: number | null;
+  revoked_reason: string | null;
 };
 
 type DbSetting = {
@@ -104,12 +107,12 @@ export class DatabaseClient {
     return { totalUsers: total, activeUsers: active, disabledUsers: disabled, totalSettings: settings };
   }
 
-  createUser(opts: {
+  async createUser(opts: {
     email: string;
     password: string;
     nickname?: string;
     role?: UserRole;
-  }): PublicUser {
+  }): Promise<PublicUser> {
     const email = String(opts.email).toLowerCase().trim();
     const id = "u_" + Math.random().toString(36).slice(2, 12);
     const now = Math.floor(Date.now() / 1000);
@@ -122,7 +125,7 @@ export class DatabaseClient {
         id,
         email,
         String(opts.nickname || email.split("@")[0]).slice(0, 255),
-        hashPassword(opts.password),
+        await hashPasswordAsync(opts.password),
         opts.role || "user",
         now,
       );
@@ -184,15 +187,15 @@ export class DatabaseClient {
     return after ? this.mapUser(after) : null;
   }
 
-  updatePassword(id: string, currentPassword: string, nextPassword: string): void {
+  async updatePassword(id: string, currentPassword: string, nextPassword: string): Promise<void> {
     const u = this.findUserById(id);
     if (!u) throw new Error("用户不存在");
-    if (!verifyPassword(currentPassword, u.password_hash)) {
+    if (!(await verifyPasswordAsync(currentPassword, u.password_hash))) {
       throw new Error("当前密码不正确");
     }
     this.db
       .prepare("UPDATE users SET password_hash = ? WHERE id = ?")
-      .run(hashPassword(nextPassword), id);
+      .run(await hashPasswordAsync(nextPassword), id);
   }
 
   updateProfile(id: string, nickname: string): PublicUser {
@@ -212,32 +215,55 @@ export class DatabaseClient {
   }
 
   purgeUserData(id: string): void {
+    // 吊销该用户全部会话(access + refresh),而不是只删 access
     this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
     // 注:实际不删用户,只清 session / 设置(按 sync_server 模式)
   }
 
-  // ============================================================
-  // Session CRUD
-  // ============================================================
-
-  createSession(userId: string): { token: string; refreshToken: string; expiresAt: number } {
-    const now = Math.floor(Date.now() / 1000);
-    const expiresAt = tokenExpiresAt(30);
-    const token = newToken("acc");
-    const refresh = newToken("ref");
-    this.db
-      .prepare(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-      )
-      .run(hashToken(token), userId, expiresAt, now);
-    this.db
-      .prepare(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-      )
-      .run(hashToken(refresh), userId, tokenExpiresAt(90), now);
-    return { token, refreshToken: refresh, expiresAt };
+  /** 统计当前 active 状态的 admin 数量(用于"不能禁用最后一个 admin"校验) */
+  countActiveAdmins(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND status = 'active'")
+      .get() as { c: number };
+    return row.c;
   }
 
+  // ============================================================
+  // Session CRUD
+  //
+  // W-1.2：sessions 表按 kind 区分 access / refresh。
+  // 历史版本两类令牌都塞进同一张表且不带类型，泄漏的 90 天 refresh token
+  // 可以直接当 Bearer 使用。authenticateBearerToken 现在只接受 kind='access'。
+  // ============================================================
+
+  /** 创建一个会话行 */
+  private insertSession(
+    token: string,
+    userId: string,
+    kind: "access" | "refresh",
+    ttlDays: number,
+  ): { token: string; expiresAt: number } {
+    const now = Math.floor(Date.now() / 1000);
+    const expiresAt = tokenExpiresAt(ttlDays);
+    this.db
+      .prepare(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, kind) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(hashToken(token), userId, expiresAt, now, kind);
+    return { token, expiresAt };
+  }
+
+  /** 创建 access + refresh 一对会话（登录 / 注册 / 刷新时调用） */
+  createSession(userId: string): { token: string; refreshToken: string; expiresAt: number } {
+    const access = this.insertSession(newToken("acc"), userId, "access", 30);
+    const refresh = this.insertSession(newToken("ref"), userId, "refresh", 90);
+    return { token: access.token, refreshToken: refresh.token, expiresAt: access.expiresAt };
+  }
+
+  /**
+   * 校验 Bearer token。
+   * **只接受 kind='access'**：refresh token 不能当访问令牌使用。
+   */
   authenticateBearerToken(token: string): { user: PublicUser; tokenHash: string } | null {
     if (!token) return null;
     const tokenHash = hashToken(token);
@@ -245,6 +271,9 @@ export class DatabaseClient {
       .prepare("SELECT * FROM sessions WHERE token_hash = ?")
       .get(tokenHash) as DbSession | undefined;
     if (!row) return null;
+    // 非 access 类型（refresh）一律拒绝
+    if (row.kind !== "access") return null;
+    if (row.revoked_at) return null;
     if (row.expires_at < Math.floor(Date.now() / 1000)) {
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return null;
@@ -254,25 +283,76 @@ export class DatabaseClient {
     return { user: this.mapUser(user), tokenHash };
   }
 
+  /**
+   * 刷新会话：轮换 refresh token。
+   *
+   * - 旧 refresh token 被标记为 `rotated`（保留行用于**重用检测**）。
+   * - 若检测到**已被轮换消费过**的 refresh token 再次被使用（重用），
+   *   立即撤销该用户的全部会话（access + refresh）。
+   * - 因 logout / 改密被吊销的 refresh token 再次出现时，只拒绝，
+   *   **不**触发全量吊销（那是用户主动行为，不是令牌泄漏）。
+   */
   refreshSession(refreshToken: string): { token: string; refreshToken: string; expiresAt: number } {
     const tokenHash = hashToken(refreshToken);
     const row = this.db
       .prepare("SELECT * FROM sessions WHERE token_hash = ?")
       .get(tokenHash) as DbSession | undefined;
     if (!row) throw new Error("refresh token 无效");
+    if (row.kind !== "refresh") throw new Error("refresh token 无效");
+    if (row.revoked_at) {
+      if (row.revoked_reason === "rotated") {
+        // 重用检测：已轮换的 refresh token 再次出现 → 令牌已泄漏 → 全量吊销
+        this.revokeAllUserTokens(row.user_id);
+        throw new Error("检测到 refresh token 重用,已撤销该用户全部会话");
+      }
+      // logout / 改密导致的正常吊销:只拒绝
+      throw new Error("refresh token 无效");
+    }
     if (row.expires_at < Math.floor(Date.now() / 1000)) {
       this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       throw new Error("refresh token 已过期");
     }
     const user = this.findUserById(row.user_id);
     if (!user || user.status !== "active") throw new Error("用户已禁用");
-    // 删旧 + 发新
-    this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    // 轮换：旧 refresh token 标记为 rotated（保留行，供重用检测）
+    this.db
+      .prepare("UPDATE sessions SET revoked_at = ?, revoked_reason = 'rotated' WHERE token_hash = ?")
+      .run(Math.floor(Date.now() / 1000), tokenHash);
     return this.createSession(user.id);
   }
 
   revokeSession(tokenHash: string): void {
     this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(String(tokenHash || ""));
+  }
+
+  /**
+   * 吊销某用户全部 refresh token（logout 时调用，access token 保留）。
+   * 原因是 `logout` —— 再次使用时只拒绝，不触发重用检测的全量吊销。
+   */
+  revokeUserRefreshTokens(userId: string): number {
+    const info = this.db
+      .prepare(
+        "UPDATE sessions SET revoked_at = ?, revoked_reason = 'logout' WHERE user_id = ? AND kind = 'refresh' AND revoked_at IS NULL",
+      )
+      .run(Math.floor(Date.now() / 1000), String(userId));
+    return info.changes;
+  }
+
+  /** 吊销某用户全部会话（access + refresh），用于改密 / 重用检测 */
+  revokeAllUserTokens(userId: string): number {
+    const info = this.db
+      .prepare("DELETE FROM sessions WHERE user_id = ?")
+      .run(String(userId));
+    return info.changes;
+  }
+
+  /** 清理过期会话（周期任务调用） */
+  purgeExpiredSessions(): number {
+    const now = Math.floor(Date.now() / 1000);
+    const info = this.db
+      .prepare("DELETE FROM sessions WHERE expires_at < ?")
+      .run(now);
+    return info.changes;
   }
 
   // ============================================================
@@ -523,6 +603,25 @@ export class DatabaseClient {
     return info.changes;
   }
 
+  /**
+   * 把缓存条数压到上限以内(超过时按 expires_at 从早到晚淘汰)。
+   * 返回被删除的行数。
+   */
+  pruneCacheToLimit(limit: number): number {
+    const max = Math.max(1, Math.floor(limit));
+    const count = (this.db.prepare("SELECT COUNT(*) AS c FROM ai_response_cache").get() as { c: number }).c;
+    if (count <= max) return 0;
+    const excess = count - max;
+    const info = this.db
+      .prepare(
+        `DELETE FROM ai_response_cache WHERE cache_key IN (
+           SELECT cache_key FROM ai_response_cache ORDER BY expires_at ASC LIMIT ?
+         )`,
+      )
+      .run(excess);
+    return info.changes;
+  }
+
   // ============================================================
   // alert_history CRUD(告警通知)
   // ============================================================
@@ -614,7 +713,12 @@ export class DatabaseClient {
     return info.changes;
   }
 
+  /** 关闭数据库连接(优雅关闭用) */
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } catch {
+      // 已关闭则忽略
+    }
   }
 }

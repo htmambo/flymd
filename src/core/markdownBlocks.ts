@@ -138,10 +138,39 @@ export async function createMarkdownBlockModel(
   const source = await preprocessMarkdownCore(input)
   const originalSource = options.originalSource ?? input
   const originalLineOffset = Math.max(0, options.originalLineOffset ?? 0)
+  const lineStarts = buildLineStarts(source)
+  // perf F-1.6：originalSource 与 source 完全相同时（预处理未改动文本），
+  // 两次 buildLineStarts 的结果必然一致 → 直接复用，省掉一次全文 charCode 扫描。
+  const originalLineStarts = originalSource === source ? lineStarts : buildLineStarts(originalSource)
+
   const env: Env = {}
   const tokens = md.parse(source, env) as Token[]
-  const lineStarts = buildLineStarts(source)
-  const originalLineStarts = buildLineStarts(originalSource)
+  return buildModelFromTokens(
+    tokens,
+    env,
+    source,
+    lineStarts,
+    originalSource,
+    originalLineStarts,
+    originalLineOffset,
+  )
+}
+
+/**
+ * 由 token 数组构建块模型。
+ *
+ * 抽成独立函数是为了让"分块 / 块 key 编号 / 标题 id 去重"这套逻辑只有一份实现，
+ * 避免块模型在多处构造时出现结构差异。
+ */
+function buildModelFromTokens(
+  tokens: Token[],
+  env: Env,
+  source: string,
+  lineStarts: number[],
+  originalSource: string,
+  originalLineStarts: number[],
+  originalLineOffset: number,
+): MarkdownBlockModel {
   const blocks: MarkdownBlock[] = []
   const headings: MarkdownHeading[] = []
   const usedHeadingIds = new Set<string>()
@@ -176,7 +205,10 @@ export async function createMarkdownBlockModel(
     const ordinal = keyOrdinals.get(baseKey) ?? 0
     keyOrdinals.set(baseKey, ordinal + 1)
     const key = ordinal ? `${baseKey}:${ordinal}` : baseKey
-    const blockTasks = scanTaskList(sourceSlice).length
+    // perf F-1.6：scanTaskList 内部会按行 split 并对每行跑两条正则，
+    // 而任务列表语法必须含 "[ ]" / "[x]" / "[X]"。
+    // 切片里没有 '[' 时必然匹配不到 → 直接跳过（与 scanTaskList 结果完全一致）。
+    const blockTasks = sourceSlice.includes('[') ? scanTaskList(sourceSlice).length : 0
     const lineCount = Math.max(1, endLine - startLine)
     const oversized = sourceSlice.length > OVERSIZED_BLOCK_CHARS || lineCount > OVERSIZED_BLOCK_LINES
     const index = blocks.length

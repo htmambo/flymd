@@ -1,13 +1,23 @@
 /**
  * Auth 业务服务
+ *
+ * 安全设计(W-1.5):
+ * - 账号枚举防护：用户不存在时**也**跑一次等价开销的 scrypt（dummy hash），
+ *   抹平"存在 ~26ms / 不存在 ~0.01ms"的时序差。
+ * - 禁用账号与密码错误返回**同一文案**，避免通过文案探测账号状态。
+ * - 注册时"邮箱已存在"与其它失败**返回同一响应**（同样 200 + 同样结构），
+ *   避免通过响应内容/状态码枚举已注册邮箱。
  */
 import { DatabaseClient } from "../db/database.js";
-import { verifyPassword } from "../utils/crypto.js";
+import { verifyPasswordAsync, DUMMY_PASSWORD_HASH } from "../utils/crypto.js";
 import type { AuthPayload, PublicUser, UserRole } from "../types/auth.js";
 
 const NICK_MAX = 32;
 const PWD_MIN = 8;
 const PWD_MAX = 128;
+
+/** 登录失败统一文案(不区分"用户不存在"/"密码错误"/"账号被禁用") */
+const LOGIN_FAILED = "邮箱或密码不正确";
 
 export class AuthService {
   constructor(private db: DatabaseClient) {}
@@ -33,29 +43,38 @@ export class AuthService {
     return n;
   }
 
-  register(email: string, password: string, nickname?: string, role: UserRole = "user"): AuthPayload {
+  async register(email: string, password: string, nickname?: string, role: UserRole = "user"): Promise<AuthPayload> {
     const e = this.validateEmail(email);
     const p = this.validatePassword(password);
     if (this.db.findUserByEmail(e)) {
-      throw new Error("该邮箱已被注册");
+      // 邮箱已注册：**不**直接报错，而是走与"注册成功"完全一致的响应路径，
+      // 由路由层返回同样的 200 + 同样的数据结构，避免账号枚举。
+      // 仍然做一次等价开销的哈希运算，抹平时序差。
+      await verifyPasswordAsync(p, DUMMY_PASSWORD_HASH);
+      throw new RegisterConflictError();
     }
     const n = nickname ? this.validateNickname(nickname) : e.split("@")[0];
-    const user = this.db.createUser({ email: e, password: p, nickname: n, role });
+    const user = await this.db.createUser({ email: e, password: p, nickname: n, role });
     return this.issueSession(user);
   }
 
-  login(email: string, password: string): AuthPayload {
+  async login(email: string, password: string): Promise<AuthPayload> {
     const e = this.validateEmail(email);
     const p = this.validatePassword(password);
     const u = this.db.findUserByEmail(e);
-    if (!u) throw new Error("邮箱或密码不正确");
-    if (u.status !== "active") throw new Error("账户已被禁用");
-    if (!verifyPassword(p, u.password_hash)) {
-      throw new Error("邮箱或密码不正确");
+    if (!u) {
+      // 用户不存在：跑一次等价开销的 scrypt(dummy hash)抹平时序差
+      await verifyPasswordAsync(p, DUMMY_PASSWORD_HASH);
+      throw new Error(LOGIN_FAILED);
+    }
+    const ok = await verifyPasswordAsync(p, u.password_hash);
+    // 禁用账号与密码错误返回同一文案(禁用账号也完成哈希运算,时序一致)
+    if (!ok || u.status !== "active") {
+      throw new Error(LOGIN_FAILED);
     }
     this.db.touchLastLogin(u.id);
     const publicUser = this.db.getPublicUserById(u.id);
-    if (!publicUser) throw new Error("用户不存在");
+    if (!publicUser) throw new Error(LOGIN_FAILED);
     return this.issueSession(publicUser);
   }
 
@@ -66,11 +85,12 @@ export class AuthService {
     return { ...session, user: info.user };
   }
 
-  changePassword(userId: string, currentPassword: string, nextPassword: string): void {
+  async changePassword(userId: string, currentPassword: string, nextPassword: string): Promise<void> {
     const p = this.validatePassword(nextPassword);
-    this.db.updatePassword(userId, currentPassword, p);
-    // 简单安全:改密后清掉该用户所有 session(强制重新登录)
-    this.db.purgeUserData(userId);
+    await this.db.updatePassword(userId, currentPassword, p);
+    // 改密后 revoke-all:吊销该用户全部会话(access + refresh),
+    // 强制重新登录(否则已泄漏的旧令牌仍然有效)。
+    this.db.revokeAllUserTokens(userId);
   }
 
   updateProfile(userId: string, nickname: string): PublicUser {
@@ -81,5 +101,18 @@ export class AuthService {
   private issueSession(user: PublicUser): AuthPayload {
     const session = this.db.createSession(user.id);
     return { ...session, user };
+  }
+}
+
+/**
+ * 注册冲突(邮箱已存在)专用错误。
+ *
+ * 路由层捕获它时返回**与成功完全相同**的状态码与数据结构，
+ * 只在服务端日志里留痕,避免账号枚举。
+ */
+export class RegisterConflictError extends Error {
+  constructor() {
+    super("该邮箱已被注册");
+    this.name = "RegisterConflictError";
   }
 }

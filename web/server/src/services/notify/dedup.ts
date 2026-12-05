@@ -5,22 +5,68 @@
  * - 限流:每 channel 每分钟最多 N 条
  *
  * 两者都接受外部注入(DatabaseClient + 内存 Map),便于单测
+ *
+ * W-1.7:
+ * - `recent` Map 之前**永不清理**(purge() 有实现但没有调用方),长期运行会无限增长。
+ *   现在构造时挂一个定时器周期清理(.unref() 不阻塞进程退出)。
+ * - dedup key 之前把整个 detail 参与哈希,而 detail 里含**每请求唯一**的 requestId,
+ *   导致同一类告警的每次请求 key 都不同 → 去重形同虚设。
+ *   现在剔除 requestId / id / timestamp 这类每次都变的字段后再哈希。
  */
 import type { DatabaseClient } from "../../db/database.js";
 import { shortHash } from "../../utils/crypto.js";
+import { env } from "../../config/env.js";
 
 const DEFAULT_DEDUP_SECONDS = 5 * 60; // 5 min
 const DEFAULT_RPM_PER_CHANNEL = 10; // 10/min/channel
 
+/** detail 里每次请求都会变的字段:参与哈希会让去重永远命中不了 */
+const VOLATILE_DETAIL_KEYS = ["requestId", "request_id", "id", "timestamp", "ts", "at"];
+
+/**
+ * 从 detail 中剔除每次请求都变的字段。
+ * 只保留"同一类事件的稳定特征"(model / provider / errorType / userId ...)。
+ */
+function stableDetail(detail: unknown): unknown {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return detail || {};
+  const obj = detail as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (VOLATILE_DETAIL_KEYS.includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export function makeDedupKey(event: string, message: string, detail?: unknown): string {
-  const payload = JSON.stringify(detail || {});
+  const payload = JSON.stringify(stableDetail(detail));
   return shortHash(`${event}|${message}|${payload}`).slice(0, 16);
 }
 
 export class NotifyDedup {
   private recent = new Map<string, number>(); // dedupKey → timestamp(ms)
+  private timer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private db: DatabaseClient, private opts: { dedupSeconds?: number } = {}) {}
+  constructor(private db: DatabaseClient, private opts: { dedupSeconds?: number } = {}) {
+    // 周期清理:之前这个 Map 永不清理,长期运行会一直增长。
+    // .unref() 保证定时器不阻止进程退出。
+    if (typeof setInterval !== "undefined") {
+      this.timer = setInterval(() => {
+        try {
+          this.purge();
+        } catch {}
+      }, env.notifyDedupPurgeIntervalMs);
+      this.timer.unref?.();
+    }
+  }
+
+  /** 停止清理定时器(优雅关闭用) */
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
 
   /** 派生 dedup key */
   key(event: string, message: string, detail?: unknown): string {

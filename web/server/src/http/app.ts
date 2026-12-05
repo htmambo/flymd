@@ -25,6 +25,7 @@ import { registerNotifyAdminRoutes } from "./routes/notify-admin.js";
 import { registerRagRoutes } from "./routes/rag.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerLegacyMockRoutes } from "./routes/legacy-mock.js";
+import { assertMasterKeyPresent } from "../services/secrets.js";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -76,6 +77,8 @@ export async function createApp(): Promise<FastifyInstance> {
 
   // DB + 服务
   const database = new DatabaseClient();
+  // 主密钥校验:DB 里有 enc:v1: 密文但没有 FLYMD_MASTER_KEY → 拒绝启动(fail-closed)
+  assertMasterKeyPresent(database);
   const authService = new AuthService(database);
   const settingsService = new SettingsService(database);
   const usageService = new UsageService(database);
@@ -154,6 +157,62 @@ export async function createApp(): Promise<FastifyInstance> {
   } else {
     await registerProdWebStatic(app);
   }
+
+  // ============================================================
+  // 安全响应头(W-1.7)
+  //
+  // 手工设置而非引入 helmet:依赖面最小,且只需要这几条。
+  // - X-Frame-Options: DENY  → 禁止被 iframe 嵌套(点击劫持)
+  // - X-Content-Type-Options: nosniff → 禁止 MIME 嗅探
+  // - Referrer-Policy: no-referrer → 不外泄 URL(含 token 的路径)
+  // - HSTS:仅在 TLS 场景下发(http 明文下发 HSTS 会把浏览器锁死在 https)
+  // ============================================================
+  app.addHook("onSend", async (request, reply) => {
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("X-Permitted-Cross-Domain-Policies", "none");
+    // request.protocol 为 https 时才下发 HSTS
+    if (env.enableHsts && request.protocol === "https") {
+      reply.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+  });
+
+  // ============================================================
+  // 后台清理任务(W-1.7)
+  //
+  // - sessions 之前只在被访问时惰性删除,长期不登录的会话会一直留在库里
+  // - AI 响应缓存之前没有周期清理
+  // 所有定时器都 .unref(),不阻止进程退出;app.close() 时统一清理。
+  // ============================================================
+  const timers: Array<ReturnType<typeof setInterval>> = [];
+  timers.push(
+    setInterval(() => {
+      try {
+        const n = database.purgeExpiredSessions();
+        if (n > 0) app.log.info(`过期会话清理:${n} 条`);
+      } catch (e) {
+        app.log.warn({ err: e }, "会话清理失败");
+      }
+    }, env.sessionPurgeIntervalMs).unref?.() as unknown as ReturnType<typeof setInterval>,
+  );
+  timers.push(
+    setInterval(() => {
+      try {
+        const n = cacheService.purgeExpired();
+        if (n > 0) app.log.info(`AI 缓存清理:${n} 条`);
+      } catch (e) {
+        app.log.warn({ err: e }, "AI 缓存清理失败");
+      }
+    }, env.cachePurgeIntervalMs).unref?.() as unknown as ReturnType<typeof setInterval>,
+  );
+
+  // 关闭时:停定时器 + 停 notify 定时器 + 关数据库
+  app.addHook("onClose", async () => {
+    for (const t of timers) clearInterval(t);
+    notifyService.stop();
+    database.close();
+  });
 
   // 全局错误处理
   app.setErrorHandler((error, request, reply) => {

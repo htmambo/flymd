@@ -12,6 +12,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const mem = vi.hoisted(() => ({
   writes: [] as Array<{ path: string; data: unknown }>,
+  renames: [] as Array<{ from: string; to: string }>,
 }))
 
 const net = vi.hoisted(() => ({
@@ -32,6 +33,10 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
   readFile: async () => new Uint8Array(),
   readDir: async () => [],
   remove: async () => {},
+  // 安装链路用"暂存目录 → 改名切换"落盘，rename 必须存在（这里只做记账）
+  rename: async (from: string, to: string) => {
+    mem.renames.push({ from, to })
+  },
   exists: async () => false,
 }))
 
@@ -181,6 +186,7 @@ beforeEach(async () => {
   const fs = await getFs()
   if (!fs) throw new Error('node:fs 不可用')
   mem.writes.length = 0
+  mem.renames.length = 0
   net.routes.clear()
   net.calls.length = 0
   bundled = loadBundled()
@@ -234,18 +240,21 @@ describe('index.json install.sha256', () => {
     }
   })
 
-  it('外部仓库条目不携带 sha256（无法本地验证）', () => {
+  it('外部仓库条目也钉死了 sha256（跨来源信任锚）', () => {
+    // 政策：索引里的**每一条**条目都必须钉死主文件摘要。
+    // 外部仓库条目同样要钉——否则首次安装就没有任何跨来源校验，
+    // 安装核心只能退化为 manifest 自声明的 integrity（与 main.js 同源，等于没校验）。
     const json = JSON.parse(readText(INDEX_URL))
-    for (const item of json.items || []) {
-      const ref = String(item?.install?.ref || '')
-      if (/\/public\/plugins\/[^/]+\/manifest\.json$/.test(ref)) continue
-      expect(item.install.sha256, item.id).toBeUndefined()
-    }
+    const missing = (json.items || [])
+      .filter((item: any) => typeof item?.install?.sha256 !== 'string')
+      .map((item: any) => item?.id)
+    expect(missing).toEqual([])
   })
 
   it('索引中的 sha256 都是合法 64 位十六进制', () => {
-    for (const [dir, hash] of pins) {
-      expect(HEX64.test(String(hash)), dir).toBe(true)
+    const json = JSON.parse(readText(INDEX_URL))
+    for (const item of json.items || []) {
+      expect(HEX64.test(String(item.install.sha256)), item.id).toBe(true)
     }
   })
 })

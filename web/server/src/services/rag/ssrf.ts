@@ -1,5 +1,5 @@
 /**
- * SSRF 防护 — baseUrl 校验
+ * SSRF 防护 — baseUrl 校验 + DNS 解析锁定
  *
  * 拒绝(即使 allowPrivate=true 也硬拒):
  *   - 169.254.0.0/16 (link-local,含 cloud metadata 169.254.169.254)
@@ -20,22 +20,39 @@
  *   - 公网 IP / 公网主机名
  *   - 白名单:flymd 官方代理
  *
- * 注意(本期未实现,记入 backlog):
- *   - DNS rebinding 防护:此处只做字符串层校验,不做 dns.lookup
- *     (dns.lookup 会引入延迟和 TOCTOU,需要 IP 锁定机制才能根治)
- *   - 真正的安全应:resolve host → 验证 IP 不在黑名单 → 发起 fetch 时
- *     用解析后的 IP 直连(host header 仍传原名)。本期不做。
+ * DNS 解析锁定(W-1.3):
+ *   - 仅做字符串层校验不够:`http://127.0.0.1.nip.io` 这类域名字符串完全合法,
+ *     但 fetch 会解析到 127.0.0.1 → SSRF。
+ *   - 因此这里对 host 做 dns.lookup({all:true}),对**每一个**返回的 IP
+ *     跑同样的黑名单校验;只要有一个 IP 命中黑名单就整体拒绝
+ *     (否则攻击者可用多 A 记录让负载均衡随机命中内网)。
+ *   - 校验通过的 IP 会被"锁定"到实际请求上(见 makePinnedLookup / safeFetch),
+ *     消除 DNS rebinding 的 TOCTOU 窗口(校验时解析到公网 IP,发请求时
+ *     重新解析到内网 IP)。
  */
+
+import dns from "node:dns/promises";
 
 export type ValidateOptions = {
   /** 允许私网 / loopback IP(自托管 LLM 场景),默认 false */
   allowPrivate?: boolean;
   /** 额外白名单主机名(默认含 flymd 官方代理) */
   additionalAllowlist?: string[];
+  /**
+   * 跳过 DNS 解析校验。
+   * 仅用于**已经**通过 safeFetch 做过解析+锁定的调用方(内部复用),
+   * 外部调用方不要设置。
+   */
+  skipDnsCheck?: boolean;
 };
 
 export type ValidateResult =
   | { ok: true; url: URL }
+  | { ok: false; reason: string };
+
+/** 解析+校验成功时,额外带上已校验的 IP 列表(供请求锁定使用) */
+export type ResolvedValidateResult =
+  | { ok: true; url: URL; ips: string[] }
   | { ok: false; reason: string };
 
 /** 默认白名单(与浏览器端插件 flymd-bge-free 保持一致) */
@@ -65,10 +82,16 @@ const IPV4_PRIVATE_RANGES: Array<{ test: (n: number) => boolean; name: string }>
  * 硬拒 IPv4 范围(allowPrivate=true 也无法绕过)
  *   - 169.254.0.0/16  cloud metadata(IMDS)
  *   - 0.0.0.0/8       Windows 路由到 127.0.0.1
+ *   - 100.64.0.0/10   CGNAT(运营商级 NAT,不应出现在公网出站目标)
+ *   - 192.0.0.0/24    IETF 协议保留
+ *   - 198.18.0.0/15   基准测试保留(RFC 2544);很多 DNS 拦截/测试网会用这一段做 sinkhole
  */
 const IPV4_HARD_BLOCKED_RANGES: Array<{ test: (n: number) => boolean; name: string }> = [
   { test: (n) => (n & 0xffff0000) >>> 0 === 0xa9fe0000, name: "169.254.0.0/16 link-local (cloud metadata)" },
   { test: (n) => (n >>> 24) === 0, name: "0.0.0.0/8" },
+  { test: (n) => (n & 0xffc00000) >>> 0 === 0x64400000, name: "100.64.0.0/10 CGNAT" },
+  { test: (n) => (n & 0xffffff00) >>> 0 === 0xc0000000, name: "192.0.0.0/24 protocol reserved" },
+  { test: (n) => (n & 0xfffe0000) >>> 0 === 0xc6120000, name: "198.18.0.0/15 benchmarking reserved" },
 ];
 
 /** 仅检查硬拒 IPv4 范围(allowPrivate 也无法绕过) */
@@ -105,11 +128,12 @@ export function isPrivateOrLoopbackIPv4(host: string): string | null {
   return null;
 }
 
-/** 从 IPv6 host 中提取 IPv4-mapped 的 IPv4 部分,否则 null
- *  处理两种形式:
- *    - 明文 ::ffff:127.0.0.1 或 ::127.0.0.1(罕见,部分解析器保留)
- *    - 十六进制 ::ffff:7f00:1(标准 URL 解析器会规范化成这种)
- *  把最后 32 位按 16-bit group 拆成 4 个字节,拼成 "a.b.c.d"
+/**
+ * 从 IPv6 host 中提取 IPv4-mapped 的 IPv4 部分,否则 null
+ * 处理两种形式:
+ *   - 明文 ::ffff:127.0.0.1 或 ::127.0.0.1(罕见,部分解析器保留)
+ *   - 十六进制 ::ffff:7f00:1(标准 URL 解析器会规范化成这种)
+ * 把最后 32 位按 16-bit group 拆成 4 个字节,拼成 "a.b.c.d"
  */
 function extractMappedIPv4(h: string): string | null {
   // 形式 1:decimal  ::ffff:127.0.0.1  /  ::127.0.0.1
@@ -230,10 +254,96 @@ export function isAllowedScheme(url: URL): boolean {
   return url.protocol === "http:" || url.protocol === "https:";
 }
 
+/** 硬拒检查 — 忽略 allowPrivate(只查 169.254/16, 0/8, "::", mapped-IP-in-hard) */
+function checkHostHard(host: string): string | null {
+  if (!host) return "empty host";
+  const h = host.toLowerCase();
+  if (h.startsWith("[") && h.endsWith("]")) {
+    const inner = h.slice(1, -1);
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(inner)) {
+      return isHardBlockedIPv4(inner);
+    }
+    return isHardBlockedIPv6(inner);
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+    return isHardBlockedIPv4(h);
+  }
+  if (h.includes(":")) {
+    return isHardBlockedIPv6(h);
+  }
+  return null;
+}
+
 /**
- * 校验 baseUrl 是否可用作 embedding 服务地址
+ * 对单个 IP 做黑名单判定。
+ * 返回 null 表示放行,否则返回原因字符串。
+ */
+export function checkIpAddress(ip: string, opts: { allowPrivate?: boolean }): string | null {
+  const addr = String(ip || "").trim();
+  if (!addr) return "empty ip";
+  // IPv6 字面量(dns.lookup 返回不带方括号)
+  if (addr.includes(":")) {
+    const hard = isHardBlockedIPv6(addr);
+    if (hard) return hard;
+    if (opts.allowPrivate) return null;
+    return isPrivateOrLoopbackIPv6(addr);
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
+    const hard = isHardBlockedIPv4(addr);
+    if (hard) return hard;
+    if (opts.allowPrivate) return null;
+    return isPrivateOrLoopbackIPv4(addr);
+  }
+  // 不是 IP 字面量:无法判定 → 保守拒绝
+  return `无法解析的地址:${addr}`;
+}
+
+/**
+ * 解析主机名的所有 A/AAAA 记录并逐个校验。
  *
- * 返回 { ok: true, url } 或 { ok: false, reason }
+ * 返回 { ips, reason }:reason 非空表示应拒绝。
+ * 解析失败(ENOTFOUND 等)也视为拒绝(fail-closed)。
+ */
+export async function resolveAndCheckHost(
+  host: string,
+  opts: { allowPrivate?: boolean } = {},
+): Promise<{ ips: string[]; reason: string | null }> {
+  const h = String(host || "").trim().replace(/^\[|\]$/g, "");
+  if (!h) return { ips: [], reason: "host 为空" };
+
+  // 已经是 IP 字面量:直接判定,无需 DNS
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":")) {
+    const reason = checkIpAddress(h, opts);
+    return { ips: reason ? [] : [h], reason };
+  }
+
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(h, { all: true, verbatim: true });
+  } catch (e) {
+    // 解析失败 → fail-closed 拒绝(否则攻击者可以用"解析失败"绕过)
+    return { ips: [], reason: `DNS 解析失败:${(e as Error)?.message || String(e)}` };
+  }
+  if (!records || records.length === 0) {
+    return { ips: [], reason: "DNS 解析结果为空" };
+  }
+  const ips: string[] = [];
+  for (const r of records) {
+    const reason = checkIpAddress(r.address, opts);
+    // 任一 IP 命中黑名单 → 整体拒绝(多 A 记录轮询命中内网的攻击)
+    if (reason) {
+      return { ips: [], reason: `DNS 解析到受限地址(${r.address}):${reason}` };
+    }
+    ips.push(r.address);
+  }
+  return { ips, reason: null };
+}
+
+/**
+ * 校验 baseUrl 是否可用作 embedding 服务地址（**同步**，只做字符串层校验）。
+ *
+ * 注意：同步版本**不**做 DNS 解析。真正的出站请求请用
+ * validateBaseUrlWithDns / safeFetch（会解析 DNS 并锁定 IP）。
  */
 export function validateBaseUrl(
   rawUrl: string,
@@ -285,22 +395,67 @@ export function validateBaseUrl(
   return { ok: true, url };
 }
 
-/** 硬拒检查 — 忽略 allowPrivate(只查 169.254/16, 0/8, "::", mapped-IP-in-hard) */
-function checkHostHard(host: string): string | null {
-  if (!host) return "empty host";
-  const h = host.toLowerCase();
-  if (h.startsWith("[") && h.endsWith("]")) {
-    const inner = h.slice(1, -1);
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(inner)) {
-      return isHardBlockedIPv4(inner);
+/**
+ * 校验 baseUrl **并**做 DNS 解析检查（异步）。
+ *
+ * 这是出站请求前的**权威**校验入口:
+ * - 字符串层校验(协议/白名单/字面量 IP)
+ * - DNS 解析 → 每个 IP 跑黑名单
+ * 返回已校验的 IP 列表,供 safeFetch 锁定到实际请求上。
+ */
+export async function validateBaseUrlWithDns(
+  rawUrl: string,
+  opts: ValidateOptions = {},
+): Promise<ResolvedValidateResult> {
+  const base = validateBaseUrl(rawUrl, opts);
+  if (!base.ok) return { ok: false, reason: base.reason };
+  const url = base.url;
+
+  // 白名单主机不做 DNS 解析(官方代理,信任)
+  const allowlist = [...DEFAULT_ALLOWLIST, ...(opts.additionalAllowlist || [])];
+  const hostLower = url.hostname.toLowerCase();
+  if (allowlist.some((d) => hostLower === d || hostLower.endsWith("." + d))) {
+    return { ok: true, url, ips: [] };
+  }
+
+  if (opts.skipDnsCheck) {
+    return { ok: true, url, ips: [] };
+  }
+
+  const { ips, reason } = await resolveAndCheckHost(url.hostname, {
+    allowPrivate: opts.allowPrivate,
+  });
+  if (reason) {
+    return { ok: false, reason };
+  }
+  return { ok: true, url, ips };
+}
+
+/**
+ * 生成一个"锁定"的 DNS lookup 函数。
+ *
+ * 返回的 lookup 只返回已校验的 IP(忽略真实 DNS),
+ * 因此即使攻击者在校验之后把域名解析改成内网 IP,
+ * 实际连接仍然会连到校验时那个公网 IP(消除 rebinding TOCTOU)。
+ *
+ * 用法(undici Agent):
+ *   const agent = new Agent({ connect: { lookup: makePinnedLookup(ips) } });
+ */
+export function makePinnedLookup(ips: string[]): (
+  hostname: string,
+  options: unknown,
+  callback: (err: NodeJS.ErrnoException | null, address?: string, family?: number) => void,
+) => void {
+  const list = ips.filter(Boolean);
+  let i = 0;
+  return (_hostname, _options, callback) => {
+    if (!list.length) {
+      callback(new Error("没有已校验的 IP 可用(SSRF 锁定失败)"), undefined, undefined);
+      return;
     }
-    return isHardBlockedIPv6(inner);
-  }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    return isHardBlockedIPv4(h);
-  }
-  if (h.includes(":")) {
-    return isHardBlockedIPv6(h);
-  }
-  return null;
+    const addr = list[i % list.length]!;
+    i = (i + 1) % list.length;
+    const family = addr.includes(":") ? 6 : 4;
+    callback(null, addr, family);
+  };
 }

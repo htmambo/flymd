@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-04T00:00:00Z",
+  "updatedAt": "2026-12-05T00:00:00Z",
   "ttlSeconds": 3600,
   "items": [
     {
@@ -12,7 +12,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "TGU-HansJack/typecho-publisher-flymd@http",
-        "type": "github"
+        "type": "github",
+        "sha256": "8392f95dcfc881b33a12f83ddbbc5554905b2518e289a7c7675858ede5fdb48a"
       }
     },
     {
@@ -24,7 +25,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "TGU-HansJack/flymd-halo@main",
-        "type": "github"
+        "type": "github",
+        "sha256": "665ab1cf50857b09b6fa59777c30271acfdbdb284da3c68d8d567fb3fc069243"
       }
     },
     {
@@ -104,7 +106,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "https://raw.githubusercontent.com/gerrampard/dinox-sync/main/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "5ae3be7f5c754f20dd7b23d2d621d730a8535ce8d773c20dc68f5a84a699fff0"
       }
     },
     {
@@ -116,7 +119,8 @@
       "category": "发布/同步",
       "install": {
         "ref": "https://raw.githubusercontent.com/gerrampard/flymd-wenyan-plugin/main/manifest.json",
-        "type": "manifest"
+        "type": "manifest",
+        "sha256": "e733227be87a9370b70bcc80a0c64e26b268a69a786827274baa59d60c905030"
       }
     },
     {
@@ -185,7 +189,8 @@
       "category": "图床上传",
       "install": {
         "ref": "xf959211192/telegraph-image-flymd@main",
-        "type": "github"
+        "type": "github",
+        "sha256": "ec9533f98b2066a60ac7000f095d2f6caaae001b0bbb4f65b1e9b595c3e1f5a6"
       }
     },
     {
@@ -197,7 +202,8 @@
       "category": "图床上传",
       "install": {
         "ref": "qqxt/flymd-web-uploader@main",
-        "type": "github"
+        "type": "github",
+        "sha256": "53ddedfd4900f111987899bee363970e12aaca4ed2091d1efbc0fc97e6824a79"
       }
     },
     {
@@ -227,18 +233,6 @@
       }
     },
     {
-      "homepage": "https://github.com/TGU-HansJack/flyshow",
-      "name": "Flyshow 一键发布",
-      "description": "将当前笔记列表以 Markdown 形式推送到 Flyshow 服务端，一键生成可在线访问的静态站点，支持自定义主题和多端访问。",
-      "author": "HansJack",
-      "id": "flyshow",
-      "category": "发布/同步",
-      "install": {
-        "ref": "TGU-HansJack/flyshow@main",
-        "type": "github"
-      }
-    },
-    {
       "homepage": "https://github.com/htmambo/flymd",
       "name": "Typecho 博文管理",
       "description": "从 Typecho 拉取博文列表并下载为本地 Markdown，支持按时间 / 分类筛选，同时支持从当前文档覆盖远端文章。",
@@ -261,7 +255,8 @@
       "category": "AI",
       "install": {
         "ref": "Vita0519/AI-Copywriting-All-Rounder@main",
-        "type": "github"
+        "type": "github",
+        "sha256": "d122aa0511d8cb38ed7a537739ccd5e9d8ff3abe602d7f78d2faa3e8bec0e71b"
       }
     },
     {
@@ -408,7 +403,7 @@
       "install": {
         "ref": "https://raw.githubusercontent.com/htmambo/flymd/main/public/plugins/ai-novel/manifest.json",
         "type": "manifest",
-        "sha256": "2eeb097ec179c56f76da950a353e9ac257ea3ef74f026832f355fbf524ee7cae"
+        "sha256": "5005628fcc183f15cc2f565d9d4429e7e07915f849444f7018cc624f5fb46a74"
       }
     },
     {
@@ -434,7 +429,8 @@
       "category": "编辑增强",
       "install": {
         "ref": "afoovo/flymd-translate-selection@master",
-        "type": "github"
+        "type": "github",
+        "sha256": "7b6127b9ad8d36ec5a1ca40b5cac4ec349380a712333c11ffa8417b0ef89ca69"
       }
     },
     {
@@ -446,7 +442,8 @@
       "category": "编辑增强",
       "install": {
         "ref": "TGU-HansJack/additional-suffix-plugin@main",
-        "type": "github"
+        "type": "github",
+        "sha256": "64e47c6ba848af66dd30377380ee90d362a3a6fe6a506a806aba819f5e854953"
       }
     }
   ]

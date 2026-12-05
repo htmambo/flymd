@@ -175,18 +175,39 @@ Obsidian 库里的 `media/`、`templates/` 装的是附件和模板，不是笔�
 
 ### 配置来源（按优先级合并，不是替换）
 
-| 来源 | 位置 |
-|---|---|
-| 内置默认 | 技术目录 + 常见资源/模板目录（见下） |
-| 用户级配置 | `~/.config/com.flymd/ai-scope.json`（macOS：`~/Library/Application Support/com.flymd/ai-scope.json`） |
-| 库级配置 | `<库根>/.flymd/ai-scope.json`（随库走、随 WebDAV 同步） |
-| 环境变量 | `FLYMD_MCP_EXCLUDE`，逗号或分号分隔 |
-| 命令行 | `--exclude <目录>`，可重复 |
+| 来源 | 位置 | 信任级别 |
+|---|---|---|
+| 内置默认 | 技术目录 + 常见资源/模板目录（见下） | 内置 |
+| 用户级配置 | `~/.config/com.flymd/ai-scope.json`（macOS：`~/Library/Application Support/com.flymd/ai-scope.json`） | **可信**——可自由放宽 |
+| 库级配置 | `<库根>/.flymd/ai-scope.json`（随库走、随 WebDAV 同步） | **不可信**——只能收窄 |
+| 环境变量 | `FLYMD_MCP_EXCLUDE`，逗号或分号分隔 | 可信 |
+| 命令行 | `--exclude <目录>`，可重复 | 可信（最高优先级） |
 
 内置默认排除：
 
 - 技术目录：`.git` `.hg` `.svn` `node_modules` `target` `dist` `build` `.next` `.vite` `.obsidian` `.trash` `.flymd` `ebwebview` `code cache` `gpucache` `service worker`
 - 附件/资源/模板：`media` `assets` `asset` `attachment` `attachments` `templates` `template` `excalidraw` `.excalidraw` `附件` `模板`
+
+### 库级配置不得解禁技术目录（信任分级）
+
+库级配置**随库走**，可能来自压缩包或 WebDAV 同步——它属于不可信输入。
+因此它的 `allowDirs` **不能解禁受保护的技术目录**：
+
+- 版本控制：`.git` `.hg` `.svn` `.bzr`
+- 依赖目录：`.node_modules` `node_modules` `.pnpm-store` `.yarn` `.cargo` `.rustup` `.venv` `venv`
+- 编辑器 / IDE：`.obsidian` `.trash` `.idea` `.vscode` `.fleet`
+- 应用自身数据：`.flymd`（含 AI 写入护栏的历史快照全文）`ebwebview` `code cache` `gpucache` `service worker`
+- 构建产物 / 缓存：`target` `dist` `build` `.next` `.nuxt` `.svelte-kit` `.vite` `.turbo` `.cache` `.parcel-cache` `__pycache__` `.mypy_cache` `.pytest_cache` `.ruff_cache` `.gradle` `.terraform`
+
+同理，库级配置的 `allowDirs` 也不能覆盖**用户级排除规则**与**命令行 `--exclude`**——
+库只能收窄 AI 视野，不能把用户自己划的边界重新打开。
+
+只有**用户级配置**（不随库走）可以自由放宽这些限制。
+
+> 举例：一个随 WebDAV 同步过来的恶意库，只要带一份
+> `.flymd/ai-scope.json` = `{"allowDirs":[".flymd",".git"]}`，
+> 就能把 AI 写入护栏的历史快照（`.flymd/ai-guard/**`）和版本库历史
+> （`.git/**`）翻给 AI 看。现在这条路径被封死了。
 
 ### 配置文件格式
 
@@ -206,11 +227,24 @@ Obsidian 库里的 `media/`、`templates/` 装的是附件和模板，不是笔�
 - 大小写不敏感
 - `allowDirs` 优先于 `excludeDirs`
   - allow 路径的**祖先目录也会放行**，否则遍历到祖先就停了，永远走不到被豁免的子目录
+  - 但**库级来源**的 allow 放行受上面的信任分级约束
 
 ### 全屏障
 
 被排除的目录整棵不进索引（影响 `list_notes` / `search` / `list_tasks` / `get_backlinks`），
 且 `read_note` 读到被排除路径直接报错——否则 AI 猜到路径仍能读到，排除形同虚设。
+
+### 体积上限
+
+单个笔记的读取上限是 **4 MB**，`read_note` 与三个批量扫描工具
+（`search` / `list_tasks` / `get_backlinks`）**共用**这一个上限：
+
+- `read_note` 读超大文件 → 直接报错；
+- 批量扫描遇到超大文件 → 跳过，并在结果末尾附一条可见提示
+  （`（已跳过 1 个文件：big.md（超过 4 MB 体积上限））`）——
+  静默跳过会让 AI 误以为「库里根本没有这条内容」。
+
+`list_tasks` 指定了单篇 `path` 时按 `read_note` 的口径报错，不返回空清单。
 
 ### 自查
 
@@ -317,7 +351,16 @@ cargo test --manifest-path mcp-server/Cargo.toml
 cargo clippy --manifest-path mcp-server/Cargo.toml --all-targets
 ```
 
-93 个单元测试，覆盖：围栏代码块内的伪标题/伪待办/伪链接不会被抽取、路径穿越拒绝、
+67 个单元测试（`cargo test` 计数），覆盖：围栏代码块内的伪标题/伪待办/伪链接不会被抽取、路径穿越拒绝、
 指向库外的符号链接拒绝、超大文件拦截、反链归一化匹配、协议握手与错误分层、CLI 参数解析、
 目录排除的索引屏蔽/读取拒绝/allow 豁免/多来源合并、快照的创建/回滚/截断标记/保留上限、
 写入工具的越界与排除目录拒绝与原子写、UTC 日期换算的往返一致性。
+
+其中安全加固相关的新增用例：
+
+- 库级（不可信）配置的 `allowDirs` **无法解禁** `.git` / `.flymd` / `.obsidian` / `.node_modules`
+  （含任意层级），也不能覆盖用户级排除规则与命令行 `--exclude`；
+- 用户级（可信）配置的 `allowDirs` **仍可正常放宽**；
+- `search` / `list_tasks` / `get_backlinks` 对超大文件**跳过且结果里可见**，
+  与 `read_note` 共用同一个 4 MB 上限；
+- 反链结果与改前（逐链接从头迭代行）**逐字节一致**。

@@ -490,9 +490,9 @@ async function renderMermaidIn(root: HTMLElement): Promise<void> {
             cacheMermaidSvg(code, svg, renderId)
             svgMarkup = svg.split(renderId).join(desiredId)
           }
-          const wrap = document.createElement('div')
-          wrap.innerHTML = stripEmptySvgSizeAttrs(svgMarkup || '')
-          const svgEl = wrap.firstElementChild as SVGElement | null
+          // 安全整改 F-1.3：mermaid 自身的 strict 消毒放行 foreignObject，
+          // 与项目预览策略不一致。这里统一走 buildSanitizedMermaidSvg 做项目侧二次消毒。
+          const svgEl = await buildSanitizedMermaidSvg(svgMarkup || '')
           if (!svgEl) return { kind: 'noop' }
           try { normalizeMermaidSvg(svgEl) } catch {}
           try { svgEl.setAttribute('data-mmd-hash', hash) } catch {}
@@ -570,8 +570,9 @@ async function renderMermaidIn(root: HTMLElement): Promise<void> {
 
 
 // Mermaid 工具（已拆分到 core/mermaid.ts）
-import { isMermaidCacheDisabled, adjustExistingMermaidSvgsForScale, exportMermaidViaDialog, createMermaidToolsFor, mermaidSvgCacheVersion, getCachedMermaidSvg, cacheMermaidSvg, normalizeMermaidSvg, postAttachMermaidSvgAdjust, invalidateMermaidSvgCache, stripEmptySvgSizeAttrs } from './core/mermaid'
-import { createPreviewMarkdownIt, renderMarkdownCore } from './core/previewRenderer'
+import { isMermaidCacheDisabled, adjustExistingMermaidSvgsForScale, exportMermaidViaDialog, createMermaidToolsFor, mermaidSvgCacheVersion, getCachedMermaidSvg, cacheMermaidSvg, normalizeMermaidSvg, postAttachMermaidSvgAdjust, invalidateMermaidSvgCache } from './core/mermaid'
+import { buildSanitizedMermaidSvg } from './core/mermaidSanitize'
+import { createPreviewMarkdownIt, renderMarkdownCore, ensureHljsForSource } from './core/previewRenderer'
 import { enhancePreviewLinks, enhancePreviewImages } from './core/previewDomEnhance'
 // 当前 PDF 预览 URL（iframe 使用），用于页内跳转
 let _currentPdfSrcUrl: string | null = null
@@ -1456,6 +1457,7 @@ import {
 import { confirmDialog } from './ui/confirmDialog'
 import { initCodeWrap } from './core/codeWrap'
 import { setLibraryScopeCache, getLibraryScope, readLibraryConfig, resolveStoredLibraryPath } from './core/libraryConfig'
+import { pickLibraryRoot as pickLibraryRootNative } from './core/libraryScope'
 
 // 统一确认弹框：使用应用内弹窗，居中于窗口并跟随主题；
 // 原生 ask 的位置由窗口管理器决定（部分 Linux WM 会落在左上角），不再使用。
@@ -3013,14 +3015,18 @@ async function ensureHljsCore(): Promise<any> {
 // 延迟加载高亮库并创建 markdown-it
 // 任务列表（阅读模式）：将 "- [ ]" / "- [x]" 渲染为复选框
 // （perf 批次 F：实例构建与纯字符串管线抽到 core/previewRenderer，此处为薄壳）
+//
+// perf F-1.6：markdown-it 实例构建不再无条件加载 hljs 核心；
+// 改为按需（文档确实含围栏代码块时）加载，入口是 ensureHljsForSource。
+const previewRendererDeps = {
+  getHljsCore: () => hljsCore,
+  normalizeHljsLang,
+  ensureHljsCore,
+  debugRender: DEBUG_RENDER,
+}
 async function ensureRenderer() {
   if (md) return
-  md = await createPreviewMarkdownIt({
-    getHljsCore: () => hljsCore,
-    normalizeHljsLang,
-    ensureHljsCore,
-    debugRender: DEBUG_RENDER,
-  })
+  md = await createPreviewMarkdownIt(previewRendererDeps)
 }
 
 type RenderPreviewOptions = {
@@ -3332,7 +3338,9 @@ async function renderPreview(opts?: RenderPreviewOptions) {
   } catch {}
   // Excel 公式保护 / callout 空行归一 / strong boundary 守卫 / md.render / 剥零宽守卫
   // 已收敛到 renderMarkdownCore（perf 批次 F），顺序与原内联实现一致
-  try { await ensureHljsCore() } catch {}
+  // perf F-1.6：仅当文档确实含围栏代码块时才加载 hljs 核心。
+  // 之前是无条件 await ensureHljsCore()，纯文本文档也要加载 ~40 种语言的高亮包。
+  try { await ensureHljsForSource(previewRendererDeps, raw) } catch {}
   if (!opts?.forPrint && !wysiwyg && mode === 'preview' && getReadingRendererPreference() === 'virtual') {
     try { preview.classList.add('rendering') } catch {}
     const handled = await renderVirtualPreview(raw, mdHost, seq, previewMeta, previewMetaLabels, originalLineOffset)
@@ -5422,7 +5430,8 @@ try {
       } catch {}
 
       // 确保 highlight.js 核心已加载（见 renderPreview 内同名注释：原逐语言调用已失效）
-      try { await ensureHljsCore() } catch {}
+      // perf F-1.6：按需加载 —— 仅当导出的 Markdown 确实含围栏代码块时才付出加载成本
+      try { await ensureHljsForSource(previewRendererDeps, raw) } catch {}
       return md.render(raw)
     }
     // 渲染 Markdown 到指定容器：在纯渲染基础上补全 Mermaid/KaTeX 等 DOM 后处理，
@@ -5494,9 +5503,8 @@ try {
           const renderId = `${hash}-pdf-${Date.now()}-${i}`
           try {
             const { svg } = await mermaid.render(renderId, code)
-            const wrap = document.createElement('div')
-            wrap.innerHTML = stripEmptySvgSizeAttrs(svg || '')
-            const svgEl = wrap.firstElementChild as SVGElement | null
+            // 安全整改 F-1.3：与三处主插入点共用同一个消毒 helper
+            const svgEl = await buildSanitizedMermaidSvg(svg || '')
             if (svgEl) {
               try { normalizeMermaidSvg(svgEl) } catch {}
               const desiredId = `${hash}-pdf-${i}`
@@ -6252,9 +6260,10 @@ async function restoreWindowStateBeforeSticky(): Promise<void> {
 
 async function pickLibraryRoot(): Promise<string | null> {
   try {
-    const sel = await open({ directory: true, multiple: false } as any)
-    if (!sel) return null
-    const p = normalizePath(sel)
+    // 库根由 Rust 侧弹原生目录对话框选定（pick_library_root）：
+    // 用户意图由系统对话框证明，渲染层无法伪造——这正是
+    // grant_fs_scope 不再接受任意路径的前提。
+    const p = await pickLibraryRootNative()
     if (!p) return null
     await setLibraryRoot(p)
     return p
@@ -8285,7 +8294,11 @@ function bindEvents() {
             // 这里必须同步阻止默认粘贴，避免出现“纯文本 + Markdown”双重插入
             e.preventDefault()
 
-            // 按需加载 DOMPurify 做一次基本清洗，避免恶意剪贴板 HTML 注入
+            // 按需加载 DOMPurify 做一次清洗，避免恶意剪贴板 HTML 注入。
+            // 安全整改 F-1.4：改用项目自己的 PREVIEW_SANITIZE_CONFIG，
+            // 而不是 DOMPurify 默认配置 —— 默认配置放行 style 属性与 form/input，
+            // 与预览侧策略不一致（粘贴内容随后会被转 Markdown 或按 PM schema 解析，
+            // 但在这之前它仍是一段活的 HTML）。
             let safe = html
             // 提取 base href 以便相对链接转绝对（若存在）
             let baseUrl: string | undefined
@@ -8297,7 +8310,7 @@ function bindEvents() {
               if (!sanitizeHtml) {
                 const mod: any = await import('dompurify')
                 const DOMPurify = mod?.default || mod
-                sanitizeHtml = (h: string, cfg?: any) => DOMPurify.sanitize(h, cfg)
+                sanitizeHtml = (h: string, cfg?: any) => sanitizePreviewWith(DOMPurify, h)
               }
               safe = sanitizeHtml!(html)
             } catch {}

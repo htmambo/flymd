@@ -55,6 +55,7 @@ async function stripPluginConfig(pluginId: string, key: string, value: any): Pro
 import { ensurePdfjsWorker } from '../core/pdfWorker'
 import { PLUGINS_DIR } from '../core/configBackup'
 import { sanitizePluginId, sanitizePluginRelPath } from './pluginPath'
+import { normalizeSha256Hex, sha256HexBytes } from '../core/sha256'
 
 // ===== PR-5: 库作用域存储工厂 =====
 // 抽离成独立函数便于单测(类比 createDocPositionStore 模式)。
@@ -138,8 +139,14 @@ import type { InstalledPlugin } from './runtime'
 export const PLUGIN_INVOKE_DENYLIST: ReadonlySet<string> = new Set<string>([
   // 动态 fs scope 授予：宿主内部命令，插件不可调用
   'grant_fs_scope',
+  // 原生选库根：宿主内部命令，插件不可调用。
+  // 库根决定整套 fs scope 的可信边界，必须只由宿主的原生对话框（用户意图）设置。
+  'pick_library_root',
   // 无库启动期打开文件白名单登记：宿主内部命令，插件不可调用
   'grant_open_path',
+  // 读取白名单环境变量（服务端共享令牌）：宿主内部命令，插件不可调用
+  // （防止插件读取宿主的环境变量）
+  'flymd_env_secret',
   // 系统钥匙串凭据读写：宿主内部命令，插件不可调用（防止插件窃取/覆写用户凭据）
   'secret_get',
   'secret_set',
@@ -175,12 +182,17 @@ export const PLUGIN_INVOKE_DENYLIST: ReadonlySet<string> = new Set<string>([
   'read_file_bytes_any',
   // 文件/安装包打开原语（宿主更新与导出流程使用）
   'open_path_guarded',
+  // 任意递归删除原语：插件不得直接调用。
+  // 理由：删除原语没有可信根约束，等于把"任意路径递归删除"交给插件代码；
+  // 可信根由服务端（Rust 侧）决定并收紧，插件侧只保留"不调用"这一层护栏。
+  'force_remove_path',
 ])
 
 // 插件公开 API：显式列出，便于契约测试发现遗漏。
-// 注意：read_text_file_any / write_text_file_any / force_remove_path / list_dir_any 仍是
+// 注意：read_text_file_any / write_text_file_any / list_dir_any 仍是
 // 大权限命令——官方插件（ai-novel、note-templates 等）依赖它们，短期内无法收紧；
-// 它们的安全性取决于“插件是否可信”，而非本表。
+// 它们的安全性取决于"插件是否可信"，而非本表。
+// force_remove_path 已移入 denylist：任意递归删除必须由宿主侧定义可信根。
 export const PLUGIN_INVOKE_PUBLIC_API: ReadonlySet<string> = new Set<string>([
   'upload_to_s3',
   'presign_put',
@@ -192,7 +204,6 @@ export const PLUGIN_INVOKE_PUBLIC_API: ReadonlySet<string> = new Set<string>([
   'flymd_imgla_list_images',
   'flymd_imgla_delete_image',
   'flymd_imgla_upload',
-  'force_remove_path',
   'read_text_file_any',
   'stat_any',
   'write_text_file_any',
@@ -790,7 +801,25 @@ function safePluginDir(p: InstalledPlugin): string {
   return `${PLUGINS_DIR}/${sanitizePluginId(p.id)}`
 }
 
-async function readPluginMainCode(p: InstalledPlugin): Promise<string> {
+/**
+ * 读取插件主文件并**在激活期复验落盘摘要**。
+ *
+ * 为什么必须复验：安装时校验过摘要，只说明"下载那一刻的字节是对的"。
+ * 落盘之后，任何能写 AppLocalData/plugins/<id>/main.js 的进程（包括另一个
+ * 声明了写权限的插件）都能把代码换掉，下次启动就以应用权限执行被替换的代码。
+ * 安装记录里的 mainSha256 是唯一可用的信任锚：它与落盘字节必须一致。
+ *
+ * 口径对齐：摘要针对**落盘的原始字节**计算（与 runtime.ts 写入侧一致，
+ * 写入用的是 writeFile 二进制），因此这里必须按二进制读，不能用 readTextFile
+ * ——文本解码会剥掉 UTF-8 BOM，摘要对不上。
+ *
+ * 分支：
+ * - 记录里有 mainSha256 且与落盘字节一致 → 正常加载（已校验）；
+ * - 有 mainSha256 但不一致 → 拒绝激活并告警（fail-closed）；
+ * - 没有 mainSha256（历史安装记录 / 本地安装未取到主文件）→ 允许加载，
+ *   但必须打一条明确的"未校验"告警，不能静默通过。
+ */
+export async function readPluginMainCode(p: InstalledPlugin): Promise<string> {
   let rel = 'main.js'
   try {
     rel = sanitizePluginRelPath(p.main, 'main.js')
@@ -798,9 +827,31 @@ async function readPluginMainCode(p: InstalledPlugin): Promise<string> {
     console.warn(`[Plugin ${p.id}] 非法 main 路径，回退 main.js:`, e)
   }
   const path = `${safePluginDir(p)}/${rel}`
-  return await readTextFile(path as any, {
+  const bytes = await readFile(path as any, {
     baseDir: BaseDirectory.AppLocalData,
   } as any)
+  const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes as any)
+
+  const expected = normalizeSha256Hex(p.mainSha256)
+  if (expected) {
+    const actual = sha256HexBytes(raw)
+    if (actual !== expected) {
+      const err = new Error(
+        `[Plugin ${p.id}] 主文件 SHA-256 校验失败，已拒绝激活（期望 ${expected}，实际 ${actual}）：${path}`,
+      )
+      console.error(err.message)
+      throw err
+    }
+  } else {
+    // 未校验分支：没有可对比的摘要。必须显式告警——静默通过等于把
+    // "安装后被替换"这条攻击链藏起来。
+    console.warn(
+      `[Plugin ${p.id}] 主文件未校验（安装记录里没有 SHA-256，可能是历史安装记录或本地安装）：${path}`,
+    )
+  }
+
+  // 用二进制解码：ignoreBOM=true 保留 BOM 字符，与旧的 readTextFile 行为一致。
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(raw)
 }
 
 export function createPluginHost(
@@ -905,7 +956,21 @@ export function createPluginHost(
 
   async function activatePlugin(p: InstalledPlugin): Promise<void> {
     if (state.activePlugins.has(p.id)) return
-    const code = await readPluginMainCode(p)
+    let code: string
+    try {
+      code = await readPluginMainCode(p)
+    } catch (e) {
+      // 摘要复验失败属于"拒绝激活"，必须让用户看见：否则插件只是"没出现"，
+      // 用户无从判断是插件坏了还是被安全策略拦下了。
+      try {
+        deps.pluginNotice(
+          `插件 "${p.name || p.id}" 未通过完整性校验，已拒绝加载`,
+          'err',
+          4000,
+        )
+      } catch {}
+      throw e
+    }
     // 用 Blob URL 而不是 data: URL 执行插件代码：
     // 发行版 CSP 的 script-src 只放行 'self' 与 blob:（data: 会扩大注入面），
     // data: 模块导入会被 CSP 直接阻断，导致所有插件无法激活。

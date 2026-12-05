@@ -18,6 +18,7 @@
 
 import { ensureDir, normSep, readTextFileAnySafe, statFileAnySafe, writeTextFileAnySafe } from './fsSafe'
 import { invoke } from '@tauri-apps/api/core'
+import { ensureLibraryRootAuthorized, LIBRARY_SCOPE_DENIED_EVENT } from './libraryScope'
 
 export interface LibraryScope {
   /** 持久化库 id；临时库/无库为 null */
@@ -53,7 +54,24 @@ export function setLibraryScopeCache(scope: LibraryScope): void {
     try { if (next.root) ensureConfigWatcher() } catch {}
     // 动态 fs scope：库变化后把新库根授予 Tauri fs 插件与后端 any 命令校验。
     // 无库时传空串由后端清理状态（此时 any 命令回退到旧行为，避免启动期误伤）。
-    try { void invoke('grant_fs_scope', { path: next.root || '' }).catch(() => {}) } catch {}
+    //
+    // 安全说明（R-1.3）：后端只接受「已由 Rust 侧原生对话框授权过」的库根，
+    // 渲染层不能自我授权（否则整套库范围校验形同虚设）。
+    // 未授权时后端会拒绝 —— 这里派发事件让上层提示用户「重新选择库目录」。
+    const nextRoot = next.root || ''
+    try {
+      void (async () => {
+        try {
+          const ok = await ensureLibraryRootAuthorized(nextRoot)
+          if (!ok && nextRoot) {
+            try { console.warn('[库 scope] 库根未授权（需通过原生对话框重新选择）:', nextRoot) } catch {}
+            try {
+              window.dispatchEvent(new CustomEvent(LIBRARY_SCOPE_DENIED_EVENT, { detail: { root: nextRoot } }))
+            } catch {}
+          }
+        } catch {}
+      })()
+    } catch {}
     try {
       window.dispatchEvent(new CustomEvent(LIBRARY_CHANGED_EVENT, { detail: { ...next } }))
     } catch {}

@@ -7,6 +7,8 @@ use tauri::{Manager, Emitter, State};
 use tauri_plugin_fs::FsExt;
 
 mod ai_guard;
+mod git_safe;
+mod hardening;
 use std::sync::atomic::Ordering;
 // 全局共享：保存通过“打开方式/默认程序”传入且可能早于前端监听的文件路径
 #[derive(Default)]
@@ -16,11 +18,17 @@ struct PendingOpenPath(std::sync::Mutex<Option<String>>);
 // http client / s3 client 缓存等字段，字段保持 pub 便于直接扩展。
 pub struct AppState {
   pub window_shown: std::sync::atomic::AtomicBool,
-  // 当前库根（动态 fs scope 的可信来源）。frontend 在库激活/切换时通过
-  // grant_fs_scope 命令写入；后端 any 路径命令据此拒绝越界访问。
+  // 当前库根。**只能**由 pick_library_root（Rust 侧原生目录对话框）写入，
+  // 或由 grant_fs_scope 从「已授权库根集合」中回填（渲染层不能凭空指定）。
+  // 后端 any 路径命令据此拒绝越界访问。
   pub library_root: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+  // 已授权库根集合（会话级）：只有经过原生对话框选定的库根才会进来。
+  // grant_fs_scope 只接受集合内的路径 —— 渲染层（或与宿主同 realm 的插件）
+  // 无法把任意目录塞进来自我授权全盘读写。
+  pub authorized_roots: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
   // 无库启动期显式授权的路径白名单：由 OS「打开方式」事件与前端文件对话框选择登记。
   // 无库时 any 路径命令仅放行这些路径（及应用内部路径），不再无条件放行一切。
+  // 注意：这里存的是**单个文件**，「位于某根之内」对文件根仅当等于该文件本身才成立。
   pub open_paths: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
   // T8 共享 reqwest client：默认配置（无 timeout/redirect/代理/TLS 等特殊项）。
   // 逐点审计结论（FR-4）：原 4 个 Client::builder() 调用点均只配置了 timeout/User-Agent，
@@ -33,6 +41,15 @@ pub struct AppState {
   // XML-RPC 专用 client：默认 client 会跟随重定向，公网 URL 可 302 到 169.254.169.254，
   // 绕过 validate_xmlrpc_url 的入口校验。这里在每一跳重定向上重新执行同一校验。
   pub http_xmlrpc: reqwest::Client,
+  // PicList 专用 client：每一跳重定向都重新做目标校验（与 http_xmlrpc 同思路），
+  // 但允许回环（本机 PicList 走 http://127.0.0.1:36602）。
+  pub http_piclist: reqwest::Client,
+  // ImgLa 专用 client：五个 ImgLa 命令共用，避免每次调用重建连接池。
+  // 超时用 per-request .timeout() 表达（client 级只保留连接复用）。
+  pub http_imgla: reqwest::Client,
+  // AI 小说后端专用 client：http1_only / pool_max_idle_per_host(0) 是 client 级配置，
+  // 只能在 client 上表达，因此单独建一个并复用。
+  pub http_ai_novel: reqwest::Client,
   // T8 S3 client 缓存：key = "endpoint|region|ak|sk|pathStyle" 组合字符串（不哈希，免碰撞），
   // value = (SdkConfig, s3::Client)。锁仅保护查/插两个短临界区，禁止持锁跨 await。
   pub s3_cache: std::sync::Mutex<std::collections::HashMap<String, (aws_config::SdkConfig, aws_sdk_s3::Client)>>,
@@ -718,7 +735,14 @@ async fn upload_to_s3(req: UploadReq, state: State<'_, AppState>) -> Result<Uplo
       let mut conf_builder = s3::config::Builder::from(&base_conf)
         .credentials_provider(creds)
         .force_path_style(req.force_path_style);
-      if let Some(ep) = &req.endpoint { if !ep.trim().is_empty() { conf_builder = conf_builder.endpoint_url(ep.trim()); } }
+      if let Some(ep) = &req.endpoint {
+        if !ep.trim().is_empty() {
+          // endpoint 校验：自建 S3/MinIO 常是 http://192.168.x.x:9000 这类私网地址，
+          // 因此明文 http 只对「白名单内的私网/回环主机」放行，公网一律 https。
+          let checked = validate_service_base(ep, ENV_PRIVATE_ENDPOINT_HOSTS)?;
+          conf_builder = conf_builder.endpoint_url(checked);
+        }
+      }
       let conf = conf_builder.build();
       let client = s3::Client::from_conf(conf);
       let tuple = (base_conf, client);
@@ -745,6 +769,12 @@ async fn upload_to_s3(req: UploadReq, state: State<'_, AppState>) -> Result<Uplo
 
   // 生成外链
   let key_enc = percent_encoding::utf8_percent_encode(&req.key, percent_encoding::NON_ALPHANUMERIC).to_string();
+  if let Some(custom) = &req.custom_domain {
+    if !custom.trim().is_empty() {
+      // 自定义域名同样要过 scheme/主机校验（否则 public_url 可以是明文 http）。
+      validate_service_base(custom, ENV_PRIVATE_ENDPOINT_HOSTS)?;
+    }
+  }
   let public_url = if let Some(custom) = &req.custom_domain {
     let base = custom.trim_end_matches('/');
     format!("{}/{}", base, key_enc)
@@ -776,11 +806,22 @@ async fn presign_put(req: PresignReq) -> Result<PresignResp, String> {
 
   let region_str = req.region.clone().unwrap_or_else(|| "us-east-1".to_string());
   let service = "s3";
-  let expires = req.expires.unwrap_or(600);
+  // 签名有效期上限 7 天：签出一个长期有效的写 URL，等于把写权限长期挂在公网上。
+  const MAX_PRESIGN_EXPIRES: u32 = 7 * 24 * 3600;
+  let expires = req.expires.unwrap_or(600).min(MAX_PRESIGN_EXPIRES);
 
   // 构建基础 URL 与 CanonicalURI
-  let ep = req.endpoint.clone().unwrap_or_else(|| "https://s3.amazonaws.com".to_string());
+  let ep = match req.endpoint.clone() {
+    Some(e) if !e.trim().is_empty() => validate_service_base(&e, ENV_PRIVATE_ENDPOINT_HOSTS)?,
+    _ => "https://s3.amazonaws.com".to_string(),
+  };
   let ep_url = ep.parse::<url::Url>().map_err(|e| format!("invalid endpoint: {e}"))?;
+  // 自定义域名同样要过 scheme/主机校验（否则 public_url 可以是明文 http）。
+  if let Some(cd) = &req.custom_domain {
+    if !cd.trim().is_empty() {
+      validate_service_base(cd, ENV_PRIVATE_ENDPOINT_HOSTS)?;
+    }
+  }
 
   fn aws_uri_encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
@@ -1127,8 +1168,44 @@ fn imgla_join(base_url: &str, path: &str) -> String {
   format!("{}/{}", b, p)
 }
 
+/// ImgLa 分页的下一页 URL：**丢弃**服务端返回的绝对 URL，一律用 base 重新拼接。
+///
+/// 原因：服务端（或被劫持的中间层）返回的 next_page_url 若是绝对 URL，
+/// 旧实现会直接拿它当下一页请求地址，而 bearer token 会附加到每一跳 ——
+/// token 就会被送到攻击者指定的任意主机。
+fn imgla_next_page(base: &str, next: &str) -> Option<String> {
+  let n = next.trim();
+  if n.is_empty() || n == "null" {
+    return None;
+  }
+  // 绝对 URL 一律丢弃（重新按 base 拼；拼出来的地址至少与 base 同源）。
+  if n.starts_with("http://") || n.starts_with("https://") || n.contains("://") {
+    // 退化：取其中的 path 部分重新拼接，仍以 base 为准。
+    if let Ok(u) = url::Url::parse(n) {
+      let p = u.path();
+      let q = u.query().map(|x| format!("?{x}")).unwrap_or_default();
+      return Some(imgla_join(base, &format!("{p}{q}")));
+    }
+    return None;
+  }
+  // 拒绝路径穿越：next 不允许含 ..
+  if n.split('/').any(|seg| seg == "..") {
+    return None;
+  }
+  Some(imgla_join(base, n))
+}
+
+/// ImgLa base URL 校验：公网要求 https；本机/私网需白名单。
+fn validate_imgla_base(raw: &str) -> Result<String, String> {
+  let base = validate_service_base(raw, ENV_PRIVATE_ENDPOINT_HOSTS)?;
+  Ok(base)
+}
+
 #[tauri::command]
-async fn flymd_imgla_upload(req: ImgLaUploadReq) -> Result<ImgLaUploadResp, String> {
+async fn flymd_imgla_upload(
+  req: ImgLaUploadReq,
+  state: State<'_, AppState>,
+) -> Result<ImgLaUploadResp, String> {
   use reqwest::multipart::{Form, Part};
   use serde_json::Value;
 
@@ -1143,10 +1220,9 @@ async fn flymd_imgla_upload(req: ImgLaUploadReq) -> Result<ImgLaUploadResp, Stri
     out
   }
 
-  let base = req.base_url.trim().trim_end_matches('/').to_string();
-  if base.is_empty() {
-    return Err("baseUrl 为空".into());
-  }
+  // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
+  // 不校验的话，渲染层可以把 token 发到任意主机（token 会被附加到每个请求）。
+  let base = validate_imgla_base(&req.base_url)?;
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err("token 为空".into());
@@ -1178,13 +1254,12 @@ async fn flymd_imgla_upload(req: ImgLaUploadReq) -> Result<ImgLaUploadResp, Stri
     }
   }
 
-  let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(40))
-    .build()
-    .map_err(|e| format!("client error: {e}"))?;
+  // 共享 client（连接池复用）；超时用 per-request .timeout() 表达。
+  let client = &state.http_imgla;
 
   let resp = client
     .post(&url)
+    .timeout(Duration::from_secs(40))
     .header("Accept", "application/json")
     .bearer_auth(&token)
     .multipart(form)
@@ -1237,23 +1312,23 @@ async fn flymd_imgla_upload(req: ImgLaUploadReq) -> Result<ImgLaUploadResp, Stri
 }
 
 #[tauri::command]
-async fn flymd_imgla_list_albums(req: ImgLaAuthReq) -> Result<Vec<ImgLaAlbum>, String> {
+async fn flymd_imgla_list_albums(
+  req: ImgLaAuthReq,
+  state: State<'_, AppState>,
+) -> Result<Vec<ImgLaAlbum>, String> {
   use std::collections::HashSet;
   use serde_json::Value;
 
-  let base = req.base_url.trim().trim_end_matches('/').to_string();
-  if base.is_empty() {
-    return Err("baseUrl 为空".into());
-  }
+  // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
+  // 不校验的话，渲染层可以把 token 发到任意主机（token 会被附加到每个请求）。
+  let base = validate_imgla_base(&req.base_url)?;
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err("token 为空".into());
   }
 
-  let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(20))
-    .build()
-    .map_err(|e| format!("client error: {e}"))?;
+  // 共享 client（连接池复用）；超时用 per-request .timeout() 表达。
+  let client = &state.http_imgla;
 
   let mut url = imgla_join(&base, "/api/v1/albums?page=1&order=earliest");
   let mut out: Vec<ImgLaAlbum> = Vec::new();
@@ -1262,6 +1337,7 @@ async fn flymd_imgla_list_albums(req: ImgLaAuthReq) -> Result<Vec<ImgLaAlbum>, S
   for _ in 0..50 {
     let resp = client
       .get(&url)
+      .timeout(Duration::from_secs(20))
       .header("Accept", "application/json")
       .bearer_auth(&token)
       .send()
@@ -1288,19 +1364,19 @@ async fn flymd_imgla_list_albums(req: ImgLaAuthReq) -> Result<Vec<ImgLaAlbum>, S
     }
 
     let next = data.get("next_page_url").and_then(|x| x.as_str()).unwrap_or("").trim();
-    if next.is_empty() || next == "null" { break; }
-    url = if next.starts_with("http://") || next.starts_with("https://") {
-      next.to_string()
-    } else {
-      imgla_join(&base, next)
-    };
+    // 绝对 next_page_url 会被丢弃并按 base 重拼 —— 否则 token 会被送到别的主机。
+    let Some(next_url) = imgla_next_page(&base, next) else { break; };
+    url = next_url;
   }
 
   Ok(out)
 }
 
 #[tauri::command]
-async fn flymd_imgla_list_strategies(req: ImgLaAuthReq) -> Result<Vec<ImgLaStrategy>, String> {
+async fn flymd_imgla_list_strategies(
+  req: ImgLaAuthReq,
+  state: State<'_, AppState>,
+) -> Result<Vec<ImgLaStrategy>, String> {
   use serde_json::Value;
 
   fn short_text(s: &str, max: usize) -> String {
@@ -1360,23 +1436,21 @@ async fn flymd_imgla_list_strategies(req: ImgLaAuthReq) -> Result<Vec<ImgLaStrat
     None
   }
 
-  let base = req.base_url.trim().trim_end_matches('/').to_string();
-  if base.is_empty() {
-    return Err("baseUrl 为空".into());
-  }
+  // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
+  // 不校验的话，渲染层可以把 token 发到任意主机（token 会被附加到每个请求）。
+  let base = validate_imgla_base(&req.base_url)?;
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err("token 为空".into());
   }
 
-  let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(20))
-    .build()
-    .map_err(|e| format!("client error: {e}"))?;
+  // 共享 client（连接池复用）；超时用 per-request .timeout() 表达。
+  let client = &state.http_imgla;
 
   let url = imgla_join(&base, "/api/v1/strategies");
   let resp = client
     .get(&url)
+    .timeout(Duration::from_secs(20))
     .header("Accept", "application/json")
     .bearer_auth(&token)
     .send()
@@ -1444,13 +1518,15 @@ async fn flymd_imgla_list_strategies(req: ImgLaAuthReq) -> Result<Vec<ImgLaStrat
 }
 
 #[tauri::command]
-async fn flymd_imgla_list_images(req: ImgLaListImagesReq) -> Result<Vec<UploadedImageRecord>, String> {
+async fn flymd_imgla_list_images(
+  req: ImgLaListImagesReq,
+  state: State<'_, AppState>,
+) -> Result<Vec<UploadedImageRecord>, String> {
   use serde_json::Value;
 
-  let base = req.base_url.trim().trim_end_matches('/').to_string();
-  if base.is_empty() {
-    return Err("baseUrl 为空".into());
-  }
+  // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
+  // 不校验的话，渲染层可以把 token 发到任意主机（token 会被附加到每个请求）。
+  let base = validate_imgla_base(&req.base_url)?;
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err("token 为空".into());
@@ -1462,13 +1538,12 @@ async fn flymd_imgla_list_images(req: ImgLaListImagesReq) -> Result<Vec<Uploaded
     url.push_str(&format!("&album_id={}", aid));
   }
 
-  let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(25))
-    .build()
-    .map_err(|e| format!("client error: {e}"))?;
+  // 共享 client（连接池复用）；超时用 per-request .timeout() 表达。
+  let client = &state.http_imgla;
 
   let resp = client
     .get(&url)
+    .timeout(Duration::from_secs(25))
     .header("Accept", "application/json")
     .bearer_auth(&token)
     .send()
@@ -1517,14 +1592,17 @@ async fn flymd_imgla_list_images(req: ImgLaListImagesReq) -> Result<Vec<Uploaded
 }
 
 #[tauri::command]
-async fn flymd_imgla_delete_image(app: tauri::AppHandle, req: ImgLaDeleteReq) -> Result<(), String> {
+async fn flymd_imgla_delete_image(
+  app: tauri::AppHandle,
+  req: ImgLaDeleteReq,
+  state: State<'_, AppState>,
+) -> Result<(), String> {
   use std::fs;
   use serde_json::Value;
 
-  let base = req.base_url.trim().trim_end_matches('/').to_string();
-  if base.is_empty() {
-    return Err("baseUrl 为空".into());
-  }
+  // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
+  // 不校验的话，渲染层可以把 token 发到任意主机（token 会被附加到每个请求）。
+  let base = validate_imgla_base(&req.base_url)?;
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err("token 为空".into());
@@ -1533,10 +1611,8 @@ async fn flymd_imgla_delete_image(app: tauri::AppHandle, req: ImgLaDeleteReq) ->
     return Err("key 非法".into());
   }
 
-  let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(25))
-    .build()
-    .map_err(|e| format!("client error: {e}"))?;
+  // 共享 client（连接池复用）；超时用 per-request .timeout() 表达。
+  let client = &state.http_imgla;
 
   // Lsky Pro+ 新旧接口并存（而且不同部署可能只支持其中一个）：
   // - 新版（用户侧）：DELETE /api/v2/user/photos，Body 为 [id, ...]，成功通常是 204
@@ -1776,6 +1852,44 @@ fn resolved_ips_blocked(host: &str, port: u16) -> Result<(), String> {
 /// XML-RPC 响应体上限（8MB）：普通 Typecho 响应远小于此值，同时阻断内存型 DoS。
 const XMLRPC_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// PicList 的明文 http 本机服务白名单（环境变量，默认关闭 = 不放行任何本机服务）。
+///
+/// PicList 默认监听 http://127.0.0.1:36602，而公网服务一律要求 https。
+/// 两者只能兼顾：要么给本机服务开白名单，要么用 https 部署。
+const ENV_PICLIST_ALLOWED_HOSTS: &str = "FLYMD_PICLIST_ALLOWED_HOSTS";
+
+/// 自建服务（自建 S3 / MinIO 等）的明文 http 白名单（环境变量，默认关闭）。
+const ENV_PRIVATE_ENDPOINT_HOSTS: &str = "FLYMD_PRIVATE_ENDPOINT_HOSTS";
+
+/// PicList 目标校验：复用 XML-RPC 的主机校验（拒绝云元数据 / link-local），
+/// 并额外要求「明文 http 只能给回环主机，且回环主机需在白名单内」。
+fn validate_piclist_url(raw: &str) -> Result<url::Url, String> {
+  let trimmed = raw.trim();
+  let u = validate_xmlrpc_url(trimmed)?;
+  let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+  let allow = hardening::host_allowlist_env(ENV_PICLIST_ALLOWED_HOSTS);
+  if u.scheme() == "http" {
+    if hardening::is_loopback_host(&host) {
+      if !hardening::host_in_allowlist(&host, u.port(), &allow) {
+        return Err(format!(
+          "本机 PicList 未在白名单内（{host}）；请设置 {ENV_PICLIST_ALLOWED_HOSTS}=host:port 或改用 https"
+        ));
+      }
+    } else if hardening::flag_enabled(hardening::FLAG_STRICT_HTTP_SCOPE, false) {
+      return Err(format!("公网 PicList 必须使用 https（{host}）"));
+    }
+  }
+  Ok(u)
+}
+
+/// 自建 S3 / ImgLa 等服务的 base URL 校验。
+fn validate_service_base(raw: &str, allow_env: &str) -> Result<String, String> {
+  let strict = hardening::flag_enabled(hardening::FLAG_STRICT_HTTP_SCOPE, false);
+  let allow = hardening::host_allowlist_env(allow_env);
+  let checked = hardening::check_service_base(raw, strict, &allow)?;
+  Ok(checked.base)
+}
+
 #[tauri::command]
 async fn http_xmlrpc_post(req: XmlHttpReq, state: State<'_, AppState>) -> Result<String, String> {
   let target = validate_xmlrpc_url(&req.url)?;
@@ -1853,7 +1967,10 @@ fn ai_novel_validate_path(path: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn ai_novel_api(req: AiNovelApiReq) -> Result<serde_json::Value, String> {
+async fn ai_novel_api(
+  req: AiNovelApiReq,
+  state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
   let path = ai_novel_validate_path(&req.path)?;
   let method = req.method.trim().to_uppercase();
   if method != "GET" && method != "POST" {
@@ -1876,18 +1993,9 @@ async fn ai_novel_api(req: AiNovelApiReq) -> Result<serde_json::Value, String> {
       || s.contains("SendRequest")
   }
 
-  let make_client = || {
-    reqwest::Client::builder()
-      .connect_timeout(Duration::from_secs(30))
-      // 很多 CDN/反代在 HTTP/2 下会“粗暴断流”（不发 close_notify），导致 rustls 报 UnexpectedEof。
-      // 这里强制降级到 HTTP/1.1，让 Connection: close 真正生效，并规避一堆 h2/ALPN 兼容性坑。
-      .http1_only()
-      // 避免复用“半死不活”的 TLS 连接（最常见的 UnexpectedEof 来源）
-      .pool_max_idle_per_host(0)
-      .build()
-  };
-
-  let client = make_client().map_err(|e| format!("client error: {e:?}"))?;
+  // 共享 client：http1_only / pool_max_idle_per_host(0) / connect_timeout 都是
+  // client 级配置，无法用 per-request 复原，因此单独建一个并复用（见 AppState 注释）。
+  let client = &state.http_ai_novel;
 
   let token = req.token.trim().to_string();
   let payload = req.body.unwrap_or_else(|| serde_json::json!({}));
@@ -1908,8 +2016,9 @@ async fn ai_novel_api(req: AiNovelApiReq) -> Result<serde_json::Value, String> {
   let mut res: Option<reqwest::Response> = None;
   let mut last_err: Option<reqwest::Error> = None;
 
-  // 首次用已构建的 client，失败后再用新 client 退避重试
-  match build_rb(&client).send().await {
+  // 首次用共享 client，失败后按退避重试（仍用同一个 client：
+  // pool_max_idle_per_host(0) 已经保证每次请求都是新连接）。
+  match build_rb(client).send().await {
     Ok(r) => res = Some(r),
     Err(e) => last_err = Some(e),
   }
@@ -1924,8 +2033,7 @@ async fn ai_novel_api(req: AiNovelApiReq) -> Result<serde_json::Value, String> {
 
       // async 上下文中用 tokio sleep，避免阻塞 runtime worker 线程（原 std::thread::sleep 会卡住整个 worker）
       tokio::time::sleep(Duration::from_millis(ms)).await;
-      let client2 = make_client().map_err(|e2| format!("client error: {e2:?}"))?;
-      match build_rb(&client2).send().await {
+      match build_rb(client).send().await {
         Ok(r2) => {
           res = Some(r2);
           break;
@@ -1990,7 +2098,11 @@ struct PicListUploadReq {
 }
 
 #[tauri::command]
-async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>) -> Result<String, String> {
+async fn flymd_piclist_upload(
+  req: PicListUploadReq,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<String, String> {
   use serde_json::Value;
   use url::form_urlencoded;
 
@@ -2005,7 +2117,15 @@ async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>)
   if !host.starts_with("http://") && !host.starts_with("https://") {
     host = format!("http://{}", host);
   }
-  let mut url = format!("{}/upload", host.trim_end_matches('/'));
+  // 目标校验：拒绝云元数据 / link-local 主机；明文 http 只放行白名单内的本机服务。
+  let base = validate_piclist_url(&host)?;
+  let host_for_dns = base.host_str().unwrap_or("").to_string();
+  let port = base.port_or_known_default().unwrap_or(80);
+  tauri::async_runtime::spawn_blocking(move || resolved_ips_blocked(&host_for_dns, port))
+    .await
+    .map_err(|e| format!("join error: {e}"))??;
+
+  let mut url = format!("{}/upload", base.as_str().trim_end_matches('/'));
 
   let mut qs: Vec<String> = Vec::new();
   if !req.key.trim().is_empty() {
@@ -2022,13 +2142,17 @@ async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>)
     url.push_str(&qs.join("&"));
   }
 
+  // 上传的文件必须在库范围内：PicList 会按 list 里的路径读盘，
+  // 渲染层可以借此让本机服务读取库外的任意文件。
+  ensure_path_in_library_scope(&req.path, &state, &app)?;
+
   let payload = serde_json::json!({
     "list": [req.path]
   });
 
-  // 共享 client：原 builder 仅 .timeout(30s)，此处用 RequestBuilder::timeout 复原（见 AppState 注释审计）
+  // 专用 client：每一跳重定向都重新做目标校验（与 http_xmlrpc 同思路）。
   let res = state
-    .http
+    .http_piclist
     .post(&url)
     .timeout(Duration::from_secs(30))
     .json(&payload)
@@ -2040,7 +2164,9 @@ async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>)
   let v: Value = res.json().await.map_err(|e| format!("json error: {e}"))?;
 
   if !status.is_success() {
-    return Err(format!("HTTP {}: {}", status.as_u16(), v));
+    // 只回状态码 + 精简摘要，不把整个响应体回传给渲染层
+    // （响应体可能含本机路径、内网信息，且体积不可控）。
+    return Err(format!("HTTP {}: {}", status.as_u16(), piclist_error_summary(&v)));
   }
 
   let ok = v
@@ -2048,7 +2174,7 @@ async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>)
     .and_then(|x| x.as_bool())
     .unwrap_or(false);
   if !ok {
-    return Err(format!("PicList 返回失败: {}", v));
+    return Err(format!("PicList 返回失败: {}", piclist_error_summary(&v)));
   }
 
   let url_field = v
@@ -2061,9 +2187,24 @@ async fn flymd_piclist_upload(req: PicListUploadReq, state: State<'_, AppState>)
       }
     })
     .and_then(|x| x.as_str())
-    .ok_or_else(|| format!("PicList 响应缺少 result 字段: {}", v))?;
+    .ok_or_else(|| "PicList 响应缺少 result 字段".to_string())?;
 
   Ok(url_field.to_string())
+}
+
+/// PicList 错误响应摘要：只取 message / error 字段的短文本，
+/// 不整体回传响应体（避免把本机路径、内网结构等信息带回渲染层）。
+fn piclist_error_summary(v: &serde_json::Value) -> String {
+  let msg = v
+    .get("message")
+    .and_then(|x| x.as_str())
+    .or_else(|| v.get("error").and_then(|x| x.as_str()))
+    .unwrap_or("");
+  if msg.trim().is_empty() {
+    return "无详细信息".to_string();
+  }
+  let t: String = msg.trim().chars().take(200).collect();
+  t
 }
 
 // 相对库根的路径（统一用 `/` 分隔）。无法计算时返回 None。
@@ -2537,12 +2678,60 @@ async fn flymd_search_files_content(
   query: String,
   max_hits: Option<usize>,
   skip_paths: Option<Vec<String>>,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
 ) -> Result<Vec<FlymdSearchHit>, String> {
+  // 库范围校验：root 之前只做 is_dir 检查，等于允许扫描整盘。
+  ensure_path_in_library_scope(&root, &state, &app)?;
+  let detailed = search_files_content_core(root, query, max_hits, skip_paths).await?;
+  // 截断标志用事件回传，而不是改返回值形状：
+  // 前端 src/ui/quickSearch.ts 依赖 `RustSearchHit[]` 的形状，
+  // 改成对象会直接打断现有调用；事件对现有调用完全透明。
+  if detailed.truncated {
+    let _ = app.emit(
+      "flymd://search-truncated",
+      serde_json::json!({
+        "truncated": true,
+        "scannedCandidates": detailed.scanned_candidates,
+        "hitCount": detailed.hits.len(),
+      }),
+    );
+  }
+  Ok(detailed.hits)
+}
+
+/// 库内全文搜索的结果（含截断信息）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlymdSearchResult {
+  hits: Vec<FlymdSearchHit>,
+  /// 候选数 / 字节预算触顶 → 结果不完整
+  truncated: bool,
+  scanned_candidates: usize,
+}
+
+/// 全文搜索的核心实现（纯逻辑，便于单测）。
+///
+/// 加固点：
+///   - 目录遍历**不跟随符号链接**（原实现用 `path.is_dir()`，会跟着 symlink 走进库外）；
+///   - 候选文件数上限 + 总字节预算：超出即置 truncated，避免把整盘读进内存；
+///   - 逐行小写复用同一个 String 缓冲（原实现每行都 to_lowercase() 分配新 String）。
+async fn search_files_content_core(
+  root: String,
+  query: String,
+  max_hits: Option<usize>,
+  skip_paths: Option<Vec<String>>,
+) -> Result<FlymdSearchResult, String> {
   use std::collections::HashSet;
   use std::fs;
   use std::path::{Path, PathBuf};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
+
+  /// 候选文件数上限：防止超大目录树把内存吃光。
+  const MAX_CANDIDATES: usize = 50_000;
+  /// 总字节预算：所有被读取文件的累计字节上限。
+  const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
   let root_path = PathBuf::from(root.clone());
   if !root_path.is_dir() {
@@ -2551,7 +2740,7 @@ async fn flymd_search_files_content(
   // 多关键词：空格分隔为 AND；引号包裹为短语
   let terms = parse_search_terms(&query);
   if terms.is_empty() {
-    return Ok(Vec::new());
+    return Ok(FlymdSearchResult { hits: Vec::new(), truncated: false, scanned_candidates: 0 });
   }
   let max_hits = max_hits.unwrap_or(80).max(1);
   let skip: HashSet<PathBuf> = skip_paths
@@ -2561,8 +2750,14 @@ async fn flymd_search_files_content(
     .collect();
 
   let result = tauri::async_runtime::spawn_blocking(move || {
-    // 1) 递归枚举候选文件（深度上限 10，与前端 listAllFiles 一致）
-    fn walk_dir(dir: &Path, depth: usize, acc: &mut Vec<PathBuf>) {
+    // 1) 递归枚举候选文件（深度上限 10，与前端 listAllFiles 一致；不跟随符号链接）
+    fn walk_dir(
+      dir: &Path,
+      depth: usize,
+      acc: &mut Vec<PathBuf>,
+      limit: usize,
+      truncated: &mut bool,
+    ) {
       if depth > 10 {
         return;
       }
@@ -2571,23 +2766,37 @@ async fn flymd_search_files_content(
         Err(_) => return,
       };
       for entry in entries.flatten() {
+        if acc.len() >= limit {
+          *truncated = true;
+          return;
+        }
         let path = entry.path();
-        if path.is_dir() {
-          walk_dir(&path, depth + 1, acc);
+        // symlink_metadata 而非 metadata：目录符号链接**不递归**
+        // （跟随符号链接会让搜索走出库外，甚至形成环）。
+        let Ok(md) = fs::symlink_metadata(&path) else { continue };
+        if md.file_type().is_symlink() {
+          continue;
+        }
+        if md.is_dir() {
+          walk_dir(&path, depth + 1, acc, limit, truncated);
         } else if crate::is_markdown_like_path(&path) {
           acc.push(path);
         }
       }
     }
     let mut candidates = Vec::<PathBuf>::new();
-    walk_dir(&root_path, 0, &mut candidates);
+    let mut truncated = false;
+    walk_dir(&root_path, 0, &mut candidates, MAX_CANDIDATES, &mut truncated);
     let indexed: Vec<(usize, PathBuf)> = candidates.into_iter().enumerate().collect();
+    let scanned_candidates = indexed.len();
 
     // 2) 多线程扫描：共享队列 + 命中上限短路
     let queue = Arc::new(Mutex::new(indexed));
     let hits = Arc::new(Mutex::new(Vec::<FlymdSearchHitRaw>::new()));
     let hit_count = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
+    let bytes_read = Arc::new(AtomicUsize::new(0));
+    let budget_hit = Arc::new(AtomicBool::new(false));
     let workers = std::thread::available_parallelism()
       .map(|n| n.get())
       .unwrap_or(4)
@@ -2600,10 +2809,16 @@ async fn flymd_search_files_content(
         let hits = Arc::clone(&hits);
         let hit_count = Arc::clone(&hit_count);
         let done = Arc::clone(&done);
+        let bytes_read = Arc::clone(&bytes_read);
+        let budget_hit = Arc::clone(&budget_hit);
         let terms = terms.clone();
         let skip = &skip;
         s.spawn(move || loop {
           if done.load(Ordering::Relaxed) {
+            break;
+          }
+          // 字节预算用尽 → 停止扫描并标记截断
+          if budget_hit.load(Ordering::Relaxed) {
             break;
           }
           let item = {
@@ -2638,6 +2853,12 @@ async fn flymd_search_files_content(
             },
             Err(_) => continue,
           };
+          // 字节预算：累计读取量超限即停
+          let used = bytes_read.fetch_add(buf.len(), Ordering::Relaxed) as u64;
+          if used + buf.len() as u64 > MAX_TOTAL_BYTES {
+            budget_hit.store(true, Ordering::Relaxed);
+            break;
+          }
           // 文件级 AND：所有关键词都在文件中出现才算命中；
           // snippet 取第一个包含任一关键词的行
           let text = String::from_utf8_lossy(&buf);
@@ -2645,11 +2866,17 @@ async fn flymd_search_files_content(
           let mut seen_count = 0usize;
           let mut snippet_line = 0usize;
           let mut snippet = String::new();
+          // 逐行小写复用同一个缓冲：原实现每行 to_lowercase() 都分配一个新 String，
+          // 长文档下 GC 压力明显。语义保持一致（Unicode 小写）。
+          let mut lower_buf = String::new();
           for (i, line) in text.lines().enumerate() {
-            let ll = line.to_lowercase();
+            lower_buf.clear();
+            // Unicode 小写（与 to_lowercase() 语义一致）：逐字符展平写入复用的缓冲，
+            // 避免每行都新分配一个 String。
+            lower_buf.extend(line.chars().flat_map(|c| c.to_lowercase()));
             let mut line_matched = false;
             for (ti, t) in terms.iter().enumerate() {
-              if ll.contains(t.as_str()) {
+              if lower_buf.contains(t.as_str()) {
                 line_matched = true;
                 if !seen[ti] {
                   seen[ti] = true;
@@ -2685,7 +2912,12 @@ async fn flymd_search_files_content(
     let mut raw = std::mem::take(&mut *hits.lock().unwrap_or_else(|e| e.into_inner()));
     raw.sort_by_key(|r| r.idx); // 保持目录遍历顺序
     raw.truncate(max_hits);
-    Ok::<Vec<FlymdSearchHit>, String>(raw.into_iter().map(|r| r.hit).collect())
+    let truncated = truncated || budget_hit.load(Ordering::Relaxed) || raw.len() >= max_hits;
+    Ok::<FlymdSearchResult, String>(FlymdSearchResult {
+      hits: raw.into_iter().map(|r| r.hit).collect(),
+      truncated,
+      scanned_candidates,
+    })
   })
   .await
   .map_err(|e| format!("join error: {e}"))??;
@@ -2883,7 +3115,9 @@ fn main() {
   let builder = builder
     .invoke_handler(tauri::generate_handler![
         grant_fs_scope,
+        pick_library_root,
         grant_open_path,
+        flymd_env_secret,
         secret_get,
         secret_set,
         secret_delete,
@@ -2957,9 +3191,20 @@ fn main() {
       init_startup_log(&app.handle());
       write_startup_log("[setup] begin");
 
+      // git 加固落盘物（空 hooks 目录 + 空 config 文件）放在应用 cache 目录，
+      // 不放 temp_dir —— 整个 /tmp 都不该被当作「应用内部路径」。
+      if let Ok(cache) = app.handle().path().cache_dir() {
+        let base = cache.join("flymd").join("git-hardening");
+        match git_safe::GitHardening::prepare(&base) {
+          Ok(hard) => git_safe::init_global(hard),
+          Err(e) => write_startup_log(&format!("[git] hardening init failed: {e}")),
+        }
+      }
+
       app.manage(AppState {
         window_shown: std::sync::atomic::AtomicBool::new(false),
         library_root: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        authorized_roots: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         open_paths: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         http: reqwest::Client::builder().build()?,
         http_xmlrpc: reqwest::Client::builder()
@@ -2974,10 +3219,34 @@ fn main() {
             }
           }))
           .build()?,
+        // PicList：每一跳重定向重新校验目标（与 http_xmlrpc 同思路，但允许回环）。
+        http_piclist: reqwest::Client::builder()
+          .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+              return attempt.stop();
+            }
+            if validate_piclist_url(attempt.url().as_str()).is_ok() {
+              attempt.follow()
+            } else {
+              attempt.stop()
+            }
+          }))
+          .build()?,
+        // ImgLa：五个命令共用一个 client，避免每次调用重建连接池。
+        http_imgla: reqwest::Client::builder().build()?,
+        // AI 小说后端：http1_only / pool_max_idle_per_host(0) 只能在 client 级表达。
+        http_ai_novel: reqwest::Client::builder()
+          .connect_timeout(Duration::from_secs(30))
+          .http1_only()
+          .pool_max_idle_per_host(0)
+          .build()?,
         s3_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         verified_installs: std::sync::Mutex::new(std::collections::HashMap::new()),
         pending_assets: std::sync::Mutex::new(std::collections::HashMap::new()),
       });
+
+      // 恢复上次经原生对话框选定的库根（只恢复路径，不恢复任何授权判定）。
+      restore_authorized_root(app.handle(), &app.state::<AppState>());
 
       // 处理 `flymd path/to/file.md` 以及文件关联传入的启动参数。
       if let Some(p) = startup_open_path_from_args() {
@@ -3500,8 +3769,8 @@ async fn download_file(
     }
     // 临时文件名带 pid + 纳秒 + 尝试序号，并用 create_new（O_EXCL）：
     // 避免并发下载互相截断，也避免有人预置同名符号链接让写入跟随到别处。
-    let (tmp, mut f) = {
-      let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+    let (tmp, f) = {
+      let mut created: Option<(std::path::PathBuf, tokio::fs::File)> = None;
       for attempt in 0..8u32 {
         let nanos = std::time::SystemTime::now()
           .duration_since(std::time::UNIX_EPOCH)
@@ -3514,10 +3783,11 @@ async fn download_file(
           nanos,
           attempt
         ));
-        match std::fs::OpenOptions::new()
+        match tokio::fs::OpenOptions::new()
           .create_new(true)
           .write(true)
           .open(&candidate)
+          .await
         {
           Ok(fh) => {
             created = Some((candidate, fh));
@@ -3533,24 +3803,29 @@ async fn download_file(
     let mut total: u64 = 0;
     let mut stream = resp.bytes_stream();
     use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut f = f;
     while let Some(chunk) = stream.next().await {
       let bytes = match chunk {
         Ok(b) => b,
         Err(e) => {
-          let _ = std::fs::remove_file(&tmp);
+          drop(f);
+          let _ = tokio::fs::remove_file(&tmp).await;
           return Err(format!("read chunk error: {e}"));
         }
       };
       total += bytes.len() as u64;
       if total > MAX_DOWNLOAD_BYTES {
         drop(f);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err("下载体积超过上限，已中止".into());
       }
       hasher.update(&bytes);
-      if let Err(e) = std::io::Write::write_all(&mut f, &bytes) {
+      // 写盘用 tokio::fs（阻塞池执行）：原来在 async fn 里直接 write_all，
+      // 512MB 下载意味着数千次阻塞写 syscall 全部跑在 tokio worker 上。
+      if let Err(e) = f.write_all(&bytes).await {
         drop(f);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("write error: {e}"));
       }
     }
@@ -3559,7 +3834,7 @@ async fn download_file(
     if let Some(exp) = expected {
       let got = hex::encode(hasher.finalize());
       if !got.eq_ignore_ascii_case(exp) {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("SHA-256 校验失败（期望 {exp}，实际 {got}）"));
       }
     }
@@ -3568,9 +3843,9 @@ async fn download_file(
     // rename 前移除旧文件（若存在）。remove_file 对符号链接只删除链接本身，
     // 不会写到链接目标；随后 rename 保证目标路径指向刚校验过的内容。
     if final_path.exists() || final_path.symlink_metadata().is_ok() {
-      let _ = std::fs::remove_file(&final_path);
+      let _ = tokio::fs::remove_file(&final_path).await;
     }
-    std::fs::rename(&tmp, &final_path).map_err(|e| {
+    tokio::fs::rename(&tmp, &final_path).await.map_err(|e| {
       let _ = std::fs::remove_file(&tmp);
       format!("保存文件失败: {e}")
     })?;
@@ -3627,12 +3902,21 @@ struct GitCommitEntry {
   date: String,
 }
 
-fn git_command() -> std::process::Command {
+/// 构造加固后的 git 命令。
+///
+/// `repo_root` 必须给出：该仓库的 `.gitattributes` 里可能声明了任意名字的
+/// `filter=<name>`，对应的 `filter.<name>.clean` 会被 `git status` / `git diff`
+/// 执行（实测确认），必须按仓库枚举出来逐个中和掉。
+///
+/// 前提记录：argv 固定为参数数组（不经 shell），所以 shell 层面的 alias 与
+/// 元字符注入都不可达；git 自身的 `alias.*` 也无法覆盖内建子命令
+/// （git 明确规定 alias 不得覆盖已存在的命令）。
+fn git_command(repo_root: &std::path::Path) -> std::process::Command {
   // mut 仅被下面的 #[cfg(windows)] 分支需要（creation_flags 取 &mut self）。
   // 不加条件属性的话，非 Windows 平台会报 "variable does not need to be mutable"，
   // 而直接删掉 mut 又会让 Windows 构建编译失败。
   #[cfg_attr(not(windows), allow(unused_mut))]
-  let mut cmd = std::process::Command::new("git");
+  let mut cmd = git_safe::command_for(repo_root);
 
   // Windows 下从 GUI 进程拉起 console 子进程时，可能会弹出一闪而过的 cmd/PowerShell 窗口。
   // 这不是“Git 插件”的业务逻辑问题，是进程创建的默认行为问题。
@@ -3647,8 +3931,20 @@ fn git_command() -> std::process::Command {
   cmd
 }
 
+/// 产 patch 的命令统一追加的选项：关掉外部 diff 驱动与 textconv 过滤器
+/// （两者都能执行任意命令，见 git_safe 模块说明）。
+fn git_patch_args() -> [&'static str; 2] {
+  git_safe::NO_EXTERNAL_DIFF
+}
+
 #[tauri::command]
-async fn git_status_summary(repo_path: String) -> Result<GitStatusSummary, String> {
+async fn git_status_summary(
+  repo_path: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<GitStatusSummary, String> {
+  // 库范围校验：仓库路径必须落在当前库内（外来目录当库打开时也必须先成为库根）。
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let res = tauri::async_runtime::spawn_blocking(move || {
     use std::path::Path;
 
@@ -3662,7 +3958,7 @@ async fn git_status_summary(repo_path: String) -> Result<GitStatusSummary, Strin
       });
     }
 
-    let output = git_command()
+    let output = git_command(path)
       .args(["rev-parse", "--show-toplevel"])
       .current_dir(path)
       .output()
@@ -3690,7 +3986,7 @@ async fn git_status_summary(repo_path: String) -> Result<GitStatusSummary, Strin
     let mut branch: Option<String> = None;
     let mut head: Option<String> = None;
 
-    let out_branch = git_command()
+    let out_branch = git_command(path)
       .args(["rev-parse", "--abbrev-ref", "HEAD"])
       .current_dir(&root)
       .output()
@@ -3702,7 +3998,7 @@ async fn git_status_summary(repo_path: String) -> Result<GitStatusSummary, Strin
       }
     }
 
-    let out_head = git_command()
+    let out_head = git_command(path)
       .args(["rev-parse", "HEAD"])
       .current_dir(&root)
       .output()
@@ -3753,7 +4049,10 @@ async fn git_restore_file_version(
   repo_path: String,
   file_path: String,
   commit: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
 ) -> Result<(), String> {
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let res = tauri::async_runtime::spawn_blocking(move || {
     use std::fs;
     use std::path::PathBuf;
@@ -3777,8 +4076,9 @@ async fn git_restore_file_version(
       .map_err(|_| "目标文件不在仓库内，已拒绝操作".to_string())?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
 
-    let output = git_command()
+    let output = git_command(&root_canon)
       .arg("show")
+      .args(git_patch_args())
       .arg(format!("{commit}:{rel_str}"))
       .current_dir(&root_canon)
       .output()
@@ -3802,7 +4102,10 @@ async fn git_file_history(
   repo_path: String,
   file_path: String,
   max_count: Option<u32>,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
 ) -> Result<Vec<GitCommitEntry>, String> {
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let res = tauri::async_runtime::spawn_blocking(move || {
     use std::path::PathBuf;
 
@@ -3815,7 +4118,7 @@ async fn git_file_history(
 
     let max = max_count.unwrap_or(50).max(1);
 
-    let mut cmd = git_command();
+    let mut cmd = git_command(&root);
     cmd.arg("log");
     cmd.arg(format!("--max-count={}", max));
     cmd.args([
@@ -3876,7 +4179,10 @@ async fn git_file_diff(
   file_path: String,
   commit: Option<String>,
   context_lines: Option<u32>,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
 ) -> Result<String, String> {
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let ctx = context_lines.unwrap_or(3);
   let commit_arg = commit.clone();
 
@@ -3897,7 +4203,9 @@ async fn git_file_diff(
 
     let ctx_lines = if ctx == 0 { 1 } else { ctx };
 
-    let mut cmd = git_command();
+    let mut cmd = git_command(&root);
+    // 产 patch：统一关掉外部 diff 驱动与 textconv（两者都能执行任意命令）。
+    cmd.args(git_patch_args());
     if let Some(cmt) = commit_arg {
       cmd.arg("show");
       cmd.arg(format!("--unified={}", ctx_lines));
@@ -3928,7 +4236,12 @@ async fn git_file_diff(
 }
 
 #[tauri::command]
-async fn git_init_repo(repo_path: String) -> Result<(), String> {
+async fn git_init_repo(
+  repo_path: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<(), String> {
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let res = tauri::async_runtime::spawn_blocking(move || {
     use std::path::PathBuf;
 
@@ -3937,7 +4250,7 @@ async fn git_init_repo(repo_path: String) -> Result<(), String> {
       return Err("路径不存在".into());
     }
 
-    let output = git_command()
+    let output = git_command(&root)
       .arg("init")
       .current_dir(&root)
       .output()
@@ -3960,7 +4273,10 @@ async fn git_commit_snapshot(
   file_path: Option<String>,
   message: String,
   all: Option<bool>,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
 ) -> Result<(), String> {
+  ensure_path_in_library_scope(&repo_path, &state, &app)?;
   let res = tauri::async_runtime::spawn_blocking(move || {
     use std::path::PathBuf;
 
@@ -3968,31 +4284,29 @@ async fn git_commit_snapshot(
     if !root.exists() {
       return Err("路径不存在".into());
     }
+    let root_canon = std::fs::canonicalize(&root).map_err(|e| format!("仓库路径不可访问: {e}"))?;
 
     let scope_all = all.unwrap_or(false) || file_path.is_none();
 
-    let mut add_cmd = git_command();
-    add_cmd.arg("add");
-    if scope_all {
-      add_cmd.arg("--all");
-    } else if let Some(fp) = &file_path {
+    // 暂存改用 plumbing：`git add` 会执行 `.git/config` 里的
+    // `filter.<name>.clean`（任意命令），而 flymd 的典型用法正是打开
+    // 「外来文件夹」，仓库里的 .git/config 不可信。
+    // hash-object --no-filters + update-index 完全不触发 filter。
+    let target: Option<std::path::PathBuf> = if scope_all {
+      None
+    } else {
+      let fp = file_path.as_ref().unwrap();
       let file = PathBuf::from(fp);
-      let rel = file.strip_prefix(&root).unwrap_or(&file);
-      add_cmd.arg(rel);
-    }
-    let add_out = add_cmd
-      .current_dir(&root)
-      .output()
+      let abs = if file.is_absolute() { file } else { root_canon.join(file) };
+      Some(abs)
+    };
+    let staged = git_safe::stage_snapshot(git_safe::global(), &root_canon, target.as_deref())
       .map_err(|e| format!("git add error: {e}"))?;
-    if !add_out.status.success() {
-      let msg = String::from_utf8_lossy(&add_out.stderr).to_string();
-      return Err(if msg.is_empty() { "git add failed".into() } else { msg });
-    }
 
-    let mut commit_cmd = git_command();
+    let mut commit_cmd = git_command(&root_canon);
     commit_cmd.arg("commit").arg("-m").arg(message);
     let commit_out = commit_cmd
-      .current_dir(&root)
+      .current_dir(&root_canon)
       .output()
       .map_err(|e| format!("git commit error: {e}"))?;
     if !commit_out.status.success() {
@@ -4002,7 +4316,7 @@ async fn git_commit_snapshot(
       }
       return Err(if msg.is_empty() { "git commit failed".into() } else { msg });
     }
-
+    let _ = staged;
     Ok(())
   })
   .await
@@ -4024,7 +4338,7 @@ fn validate_any_path_arg(path: &str) -> Result<(), String> {
   Ok(())
 }
 
-/// 库根之外、但属于应用自身的路径（插件目录、Office 预览缓存、临时目录）。
+/// 库根之外、但属于应用自身的路径（插件目录、Office 预览缓存、缓存目录）。
 /// 这些路径由应用内部生成，不属于用户库，不计入 fs scope 越界。
 fn is_internal_app_path(path: &std::path::Path, app: &tauri::AppHandle) -> bool {
   let canon = match std::fs::canonicalize(path) { Ok(p) => p, Err(_) => return false };
@@ -4032,13 +4346,20 @@ fn is_internal_app_path(path: &std::path::Path, app: &tauri::AppHandle) -> bool 
   if let Ok(p) = app.path().app_local_data_dir() { roots.push(p); }
   if let Ok(p) = app.path().app_data_dir() { roots.push(p); }
   if let Ok(p) = app.path().cache_dir() { roots.push(p); }
-  roots.push(std::env::temp_dir());
+  // 只认应用自己的缓存子目录，不再把整个 temp_dir() 当内部路径：
+  // 整个 /tmp 视为「内部」等于把系统临时目录整体开放给库范围校验。
+  if let Ok(p) = app.path().cache_dir() {
+    roots.push(p.join("flymd"));
+  }
   roots.into_iter().any(|r| std::fs::canonicalize(&r).map(|c| canon.starts_with(c)).unwrap_or(false))
 }
 
 /// 动态 fs scope 的命令层校验：路径必须位于当前库根内，或是应用内部路径 / 显式授权路径。
 /// 库根未设置（无库启动期）时不再无条件放行：仅放行 OS「打开方式」或文件对话框登记的
 /// 白名单路径。grant_fs_scope 一旦写入库根即按库根校验，空路径会把状态清回 None（回落到白名单）。
+///
+/// 目标**可以尚不存在**（新建文件、原子写的 .tmp、锁文件等场景）：
+/// 此时规范化「父目录 + 文件名」，父目录不可访问才算失败。
 fn ensure_path_in_library_scope(
   path: &str,
   state: &AppState,
@@ -4046,7 +4367,7 @@ fn ensure_path_in_library_scope(
 ) -> Result<(), String> {
   let root = match state.library_root.lock() { Ok(g) => g.clone(), Err(_) => return Err("scope state poisoned".into()) };
   let p = std::path::Path::new(path);
-  let canon = std::fs::canonicalize(p).map_err(|e| format!("路径不可访问: {e}"))?;
+  let canon = hardening::canonicalize_target(p)?;
 
   if let Some(root) = root {
     let root_canon = std::fs::canonicalize(&root).map_err(|e| format!("库根不可访问: {e}"))?;
@@ -4122,6 +4443,225 @@ async fn grant_open_path(path: String, state: State<'_, AppState>) -> Result<(),
   Ok(())
 }
 
+/// 读取**白名单内**的环境变量，用于把宿主侧配置的服务端凭据交给前端。
+///
+/// 为什么要这个命令：某些能力需要一个「客户端与服务端共享的令牌」。该令牌原先
+/// 以字面量写在 TS 源码里，会随发行包一起分发——任何人从 bundle 里提取即可，
+/// 服务端的「软门槛」形同虚设。改为由宿主在运行时从环境变量读取，
+/// 不再进入发行包。
+///
+/// 安全约束：
+/// - **只认白名单 key**，不做任何前缀匹配（否则 `FOO_SECRET` 之类也能被读出）。
+/// - **没有硬编码回退值**：未配置就返回 None，由调用方明确禁用该能力
+///   （不做静默降级，也不发无令牌请求）。
+/// - 仅宿主内部可调用（已加入 PLUGIN_INVOKE_DENYLIST）：插件不得借此读取环境变量。
+#[tauri::command]
+async fn flymd_env_secret(key: String) -> Option<String> {
+  match key.as_str() {
+    "FLYMD_CLIENT_TOKEN_SECRET" => std::env::var("FLYMD_CLIENT_TOKEN_SECRET").ok(),
+    _ => None,
+  }
+}
+
+/// 把已授权的库根登记进「已授权集合」并写入当前库根。
+///
+/// 唯一的入口约束：**调用方必须是 Rust 侧的原生对话框路径**（pick_library_root）
+/// 或「从已授权集合里回填」（grant_fs_scope）。渲染层无法凭空指定库根。
+fn register_authorized_root(state: &AppState, canon: std::path::PathBuf) {
+  if let Ok(mut roots) = state.authorized_roots.lock() {
+    if !roots.contains(&canon) {
+      roots.push(canon.clone());
+    }
+  }
+  if let Ok(mut root) = state.library_root.lock() {
+    *root = Some(canon);
+  }
+}
+
+/// 库根的持久化记录：只由 pick_library_root（原生对话框）写入。
+///
+/// 为什么需要它：库根是应用的核心状态，重启后前端会再次用 store 里的库根
+/// 调用 grant_fs_scope；若 Rust 侧完全忘记授权，库目录就读写不了了。
+/// 这里持久化的只是「用户选过的路径」，**不是**任何授权判定结果——
+/// 授权判定每次会话都重新计算（删除可信根集合不落盘）。
+fn library_root_state_file(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+  let dir = app.path().app_local_data_dir().ok()?;
+  Some(dir.join("library-root.json"))
+}
+
+/// 持久化记录里最多保留多少个「用户选过的库根」。
+const AUTHORIZED_ROOTS_MAX: usize = 16;
+
+/// 从持久化记录恢复「用户曾用原生对话框选过的库根」。
+///
+/// 恢复的只是**路径**（用户选过的目录），不是任何授权判定结果：
+///   - 删除可信根集合仍然每次会话从当前 state 重新计算（不落盘）；
+///   - 运行时 fs scope 不会在这里授予（只有当前激活的库根才会被 allow_directory）。
+///
+/// 为什么需要它：库根是应用的核心状态，重启后前端会用 store 里的库根再次
+/// 调用 grant_fs_scope；若 Rust 侧完全不记得「这个目录是用户选过的」，
+/// 库目录就读写不了了。
+fn restore_authorized_root(app: &tauri::AppHandle, state: &AppState) {
+  let Some(file) = library_root_state_file(app) else { return };
+  let Ok(text) = std::fs::read_to_string(&file) else { return };
+  let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+  let Some(list) = v.get("roots").and_then(|x| x.as_array()) else { return };
+  let mut restored: Vec<std::path::PathBuf> = Vec::new();
+  for item in list.iter().take(AUTHORIZED_ROOTS_MAX) {
+    let Some(p) = item.as_str() else { continue };
+    let Ok(canon) = std::fs::canonicalize(p) else { continue };
+    if !canon.is_dir() { continue; }
+    restored.push(canon);
+  }
+  if let Ok(mut roots) = state.authorized_roots.lock() {
+    for r in restored {
+      if !roots.contains(&r) {
+        roots.push(r);
+      }
+    }
+  }
+}
+
+/// 持久化「用户选过的库根」列表（仅 pick_library_root 调用）。
+fn persist_authorized_root(app: &tauri::AppHandle, canon: &std::path::Path) {
+  let Some(file) = library_root_state_file(app) else { return };
+  if let Some(parent) = file.parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  let mut list: Vec<String> = Vec::new();
+  if let Ok(text) = std::fs::read_to_string(&file) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+      if let Some(arr) = v.get("roots").and_then(|x| x.as_array()) {
+        for item in arr.iter().take(AUTHORIZED_ROOTS_MAX) {
+          if let Some(p) = item.as_str() {
+            list.push(p.to_string());
+          }
+        }
+      }
+    }
+  }
+  let canon_str = canon.to_string_lossy().to_string();
+  list.retain(|p| p != &canon_str);
+  list.push(canon_str);
+  // 有界：只保留最近选过的若干个，避免文件无限增长。
+  while list.len() > AUTHORIZED_ROOTS_MAX {
+    list.remove(0);
+  }
+  let payload = serde_json::json!({ "roots": list });
+  if let Ok(text) = serde_json::to_string_pretty(&payload) {
+    let _ = std::fs::write(&file, text);
+  }
+}
+
+/// 把库根动态授予 asset 协议（图片/附件预览用 asset: URL 读取本地文件）。
+///
+/// 为什么需要动态授予：assetProtocol.scope 是**构建期**配置（tauri.conf.json），
+/// 静态条目只能是 $DOCUMENT/$PICTURE/$DOWNLOAD 这类常见目录；
+/// 库根是用户自己挑的（可能是 D:\notes），必须在运行时授予。
+/// scope::fs::Scope 内部是 Arc<ScopeInner>，克隆共享同一份 allowed_patterns，
+/// 因此这里的运行时授权对 asset 协议处理器同样生效。
+fn grant_asset_scope(app: &tauri::AppHandle, canon: &std::path::Path) {
+  if !hardening::flag_enabled(hardening::FLAG_STRICT_ASSET_SCOPE, false) {
+    // 宽松模式（默认）：库根不做动态授予 —— asset 走配置里的常见目录即可。
+    // 这保持了「默认不改变现有用户行为」的取舍。
+    return;
+  }
+  let scope = app.asset_protocol_scope();
+  if let Err(e) = scope.allow_directory(canon, true) {
+    write_startup_log(&format!("[asset] 授予库根 asset scope 失败: {e}"));
+  }
+}
+
+/// 明显不能作为「库根」的目录：文件系统根、用户 home、临时目录根。
+///
+/// 这些目录当库根意味着「整个盘/整个 home 都是库」——
+/// 既不符合使用预期，也让任何基于库根的范围校验失去意义。
+fn is_implausible_library_root(canon: &std::path::Path) -> bool {
+  // 文件系统根（"/" 或 "C:\\"）：没有父目录
+  if canon.parent().is_none() {
+    return true;
+  }
+  if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+    if let Ok(home_canon) = std::fs::canonicalize(&home) {
+      if canon == home_canon {
+        return true;
+      }
+    }
+  }
+  if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+    if canon == tmp {
+      return true;
+    }
+  }
+  false
+}
+
+/// 原生选库命令：**在 Rust 内部**打开系统目录对话框。
+///
+/// 为什么必须由 Rust 侧弹窗：渲染层（或与宿主同 realm 的插件）能构造任意路径，
+/// 若允许它指定库根，整套 ensure_path_in_library_scope 就等于自我授权全盘读写。
+/// 原生对话框是「用户意图」的唯一可验证来源。
+///
+/// 返回：用户选定的库根绝对路径；用户取消则返回 None。
+#[tauri::command]
+async fn pick_library_root(
+  app: tauri::AppHandle,
+  state: State<'_, AppState>,
+  suggested: Option<String>,
+) -> Result<Option<String>, String> {
+  use tauri_plugin_dialog::DialogExt;
+
+  // blocking_pick_folder 会阻塞当前线程，必须放到阻塞线程池里，
+  // 不能占着 tokio worker。
+  let app_for_dialog = app.clone();
+  let suggested_dir = suggested.and_then(|s| {
+    let p = std::path::PathBuf::from(s);
+    if p.is_dir() { Some(p) } else { None }
+  });
+  let picked = tauri::async_runtime::spawn_blocking(move || {
+    let mut builder = app_for_dialog.dialog().file();
+    builder = builder.set_title("选择库目录");
+    // suggested 只是对话框的初始目录（便于用户重新授权同一个库），
+    // 不构成授权 —— 真正的授权来自用户在原生对话框里的确认动作。
+    if let Some(dir) = suggested_dir {
+      builder = builder.set_directory(dir);
+    }
+    builder.blocking_pick_folder()
+  })
+  .await
+  .map_err(|e| format!("join error: {e}"))?;
+
+  let Some(file_path) = picked else {
+    // 用户取消：不算错误，也不改变已有授权。
+    return Ok(None);
+  };
+  let raw = match file_path.into_path() {
+    Ok(p) => p,
+    Err(e) => return Err(format!("无法解析所选目录: {e}")),
+  };
+  if !raw.is_absolute() { return Err("所选目录不是绝对路径".into()); }
+  let canon = std::fs::canonicalize(&raw).map_err(|e| format!("所选目录不可访问: {e}"))?;
+  if !canon.is_dir() { return Err("所选目录不是有效目录".into()); }
+  if is_implausible_library_root(&canon) {
+    return Err("不能把整个磁盘 / 用户主目录 / 临时目录根作为库根，请选择更具体的目录".into());
+  }
+
+  register_authorized_root(&state, canon.clone());
+  // 动态 fs scope：递归授权库根，供 plugin-fs 的常规 API 使用。
+  // tauri::fs::Scope 内部是 Arc<ScopeInner>，克隆共享同一份 allowed_patterns，
+  // 因此这里的运行时授权对 plugin-fs 的命令同样生效。
+  app.fs_scope()
+    .allow_directory(&canon, true)
+    .map_err(|e| format!("授予 fs scope 失败: {e}"))?;
+  grant_asset_scope(&app, &canon);
+  persist_authorized_root(&app, &canon);
+  Ok(Some(canon.to_string_lossy().to_string()))
+}
+
+/// 切换当前库根并授予动态 fs scope。
+///
+/// 入参**只能是**已由 pick_library_root 登记过的库根（会话集合或持久化记录），
+/// 渲染层无法指定任意目录。空路径 = 清理当前库根状态。
 #[tauri::command]
 async fn grant_fs_scope(path: String, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
   // 空路径 = 无库：清理命令层约束，回到启动期放行状态。
@@ -4134,8 +4674,27 @@ async fn grant_fs_scope(path: String, app: tauri::AppHandle, state: State<'_, Ap
   if !p.is_absolute() { return Err("库根必须是绝对路径".into()); }
   if !p.is_dir() { return Err("库根不是有效目录".into()); }
   let canon = std::fs::canonicalize(&p).map_err(|e| format!("库根不可访问: {e}"))?;
+  // 明显不合理的库根一律拒绝（两种模式都拦）：文件系统根 / home / 临时目录根。
+  if is_implausible_library_root(&canon) {
+    return Err("不能把整个磁盘 / 用户主目录 / 临时目录根作为库根".into());
+  }
+  // 只接受已授权集合里的库根：这是「渲染层不能自我授权」的关键闸门。
+  //
+  // FLYMD_STRICT_FS_SCOPE=0（默认）时保留旧行为（渲染层指定的目录也接受），
+  // 避免升级即打断既有用户；置 1 后进入严格模式。
+  // ⚠️ 严格模式会让「升级前选过的库」失效，需要重新用原生对话框选一次。
+  let strict = hardening::flag_enabled(hardening::FLAG_STRICT_FS_SCOPE, false);
+  let authorized = state
+    .authorized_roots
+    .lock()
+    .map(|roots| roots.iter().any(|r| *r == canon))
+    .unwrap_or(false);
+  if strict && !authorized {
+    return Err("该目录未经原生对话框授权，不能作为库根；请先通过「选择库目录」选定".into());
+  }
   // 插件 fs scope：运行时授予当前库根（递归），供 plugin-fs 的常规 API 使用。
   app.fs_scope().allow_directory(&canon, true).map_err(|e| format!("授予 fs scope 失败: {e}"))?;
+  grant_asset_scope(&app, &canon);
   if let Ok(mut root) = state.library_root.lock() { *root = Some(canon); }
   Ok(())
 }
@@ -4264,62 +4823,115 @@ fn gen_lock_token() -> String {
     format!("{:x}-{:x}", now, c)
 }
 
-/// 原子写：先写 `<path>.tmp` → fsync → rename → fsync 父目录。
-/// 任一失败清理残留 .tmp 并返回错误。
+/// 原子写：先写旁路临时文件 → fsync → rename → fsync 父目录。
+/// 任一失败清理残留临时文件并返回错误。
+///
+/// 旁路文件的安全要求（R-1.8）：
+///   - 用 `create_new(true)`（O_EXCL）创建：路径已存在（含符号链接）时直接失败，
+///     绝不会跟随符号链接把内容写到别处；
+///   - 文件名带随机后缀并做冲突重试：并发写不会互相截断；
+///   - 创建前用 symlink_metadata 判定符号链接并直接拒绝；
+///   - 旁路路径同样做库范围校验（tmp 与目标同目录，但校验不能省）。
 #[tauri::command]
 async fn write_file_atomic(path: String, content: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    validate_any_path_arg(&path)?;
-    ensure_path_in_library_scope(&path, &state, &app)?;
-    use std::fs;
-    use std::io::Write;
-    use std::path::PathBuf;
+  validate_any_path_arg(&path)?;
+  ensure_path_in_library_scope(&path, &state, &app)?;
+  use std::fs;
+  use std::io::Write;
+  use std::path::PathBuf;
 
-    let pathbuf = PathBuf::from(&path);
-    let tmp_path = match pathbuf.file_name() {
-        Some(name) => {
-            let mut s = name.to_os_string();
-            s.push(".tmp");
-            match pathbuf.parent() {
-                Some(p) => p.join(s),
-                None => return Err("invalid path: no parent".into()),
-            }
-        }
-        None => return Err("invalid path: no file name".into()),
-    };
+  let pathbuf = PathBuf::from(&path);
+  let tmp_path = match pathbuf.file_name() {
+    Some(name) => {
+      let mut s = name.to_os_string();
+      s.push(".tmp");
+      match pathbuf.parent() {
+        Some(p) => p.join(s),
+        None => return Err("invalid path: no parent".into()),
+      }
+    }
+    None => return Err("invalid path: no file name".into()),
+  };
+  // 旁路路径也要在库范围内：tmp 与目标同目录，但「同目录」不等于「同一权限域」。
+  ensure_path_in_library_scope(&tmp_path.to_string_lossy(), &state, &app)?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        // 确保父目录存在
-        if let Some(parent) = pathbuf.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| format!("create_dir_all error: {e}"))?;
-            }
-        }
-        // 写 tmp 文件
-        {
-            let mut f = fs::File::create(&tmp_path)
-                .map_err(|e| format!("create tmp error: {e}"))?;
-            f.write_all(content.as_bytes())
-                .map_err(|e| format!("write tmp error: {e}"))?;
-            f.sync_all().map_err(|e| format!("fsync tmp error: {e}"))?;
-        }
-        // rename (POSIX 原子; Windows ReplaceFile 行为等价)
-        fs::rename(&tmp_path, &pathbuf).map_err(|e| {
-            // 失败时尽力清理 tmp
-            let _ = fs::remove_file(&tmp_path);
-            format!("rename error: {e}")
-        })?;
-        // fsync 父目录确保 rename 元数据落盘（POSIX 需要,Windows 忽略）
-        if let Some(parent) = pathbuf.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| format!("join error: {e}"))??;
+  tauri::async_runtime::spawn_blocking(move || {
+    // 确保父目录存在
+    if let Some(parent) = pathbuf.parent() {
+      if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all error: {e}"))?;
+      }
+    }
+    // 写旁路临时文件（O_EXCL + 随机后缀 + 冲突重试，同 download_file 的既有模式）
+    {
+      let (tmp_file, mut f) = create_exclusive_sidecar(&tmp_path)
+        .map_err(|e| format!("create tmp error: {e}"))?;
+      f.write_all(content.as_bytes())
+        .map_err(|e| format!("write tmp error: {e}"))?;
+      f.sync_all().map_err(|e| format!("fsync tmp error: {e}"))?;
+      // rename (POSIX 原子; Windows ReplaceFile 行为等价)
+      fs::rename(&tmp_file, &pathbuf).map_err(|e| {
+        // 失败时尽力清理旁路文件
+        let _ = fs::remove_file(&tmp_file);
+        format!("rename error: {e}")
+      })?;
+    }
+    // fsync 父目录确保 rename 元数据落盘（POSIX 需要,Windows 忽略)
+    if let Some(parent) = pathbuf.parent() {
+      if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+      }
+    }
+    Ok::<(), String>(())
+  })
+  .await
+  .map_err(|e| format!("join error: {e}"))??;
 
-    Ok(())
+  Ok(())
+}
+
+/// 以 O_EXCL 方式创建旁路文件（随机后缀 + 冲突重试），返回 (最终路径, 文件句柄)。
+///
+/// 为什么不用 `File::create`：它会**跟随符号链接** —— 攻击者预置一个
+/// `x.md.tmp -> /etc/passwd` 的符号链接，就能让写入落到库外任意文件。
+/// `create_new(true)` 在路径已存在（含符号链接）时必然失败，因此天然免疫。
+fn create_exclusive_sidecar(base: &std::path::Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+  let parent = base.parent().unwrap_or(std::path::Path::new("."));
+  let stem = base
+    .file_name()
+    .map(|s| s.to_string_lossy().to_string())
+    .unwrap_or_else(|| "sidecar".to_string());
+  let mut last_err: Option<std::io::Error> = None;
+  for attempt in 0..8u32 {
+    let nanos = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or(0);
+    let candidate = parent.join(format!("{stem}.{}.{}.{}.tmp", std::process::id(), nanos, attempt));
+    // 预置符号链接检测：命中即拒绝（O_EXCL 本身也会失败，这里给出明确原因）。
+    if hardening::is_symlink(&candidate) {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "旁路文件路径是符号链接，已拒绝",
+      ));
+    }
+    match std::fs::OpenOptions::new()
+      .create_new(true)
+      .write(true)
+      .open(&candidate)
+    {
+      Ok(fh) => return Ok((candidate, fh)),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        last_err = Some(e);
+        continue;
+      }
+      Err(e) => return Err(e),
+    }
+  }
+  Err(last_err.unwrap_or_else(|| std::io::Error::new(
+    std::io::ErrorKind::AlreadyExists,
+    "无法创建旁路临时文件",
+  )))
 }
 
 /// 启动期清理：扫描 `<root>/.flymd/*.tmp` 删除。返回删除数量。
@@ -4385,6 +4997,8 @@ async fn try_lock_file(path: String, timeout_ms: u64, state: State<'_, AppState>
         }
         None => return Err("invalid path: no file name".into()),
     };
+    // 旁路路径同样做库范围校验（lock 与目标同目录，但校验不能省）。
+    ensure_path_in_library_scope(&lock_path.to_string_lossy(), &state, &app)?;
     let timeout = Duration::from_millis(timeout_ms);
 
     let (tx, rx) = mpsc::channel::<Result<String, String>>();
@@ -4398,11 +5012,28 @@ async fn try_lock_file(path: String, timeout_ms: u64, state: State<'_, AppState>
                         .map_err(|e| format!("create_dir_all error: {e}"))?;
                 }
             }
-            let f = std::fs::OpenOptions::new()
-                .create(true)
+            // 锁文件必须**固定名字**：两个进程要锁同一个 inode 才能互斥，
+            // 所以这里不能像写入旁路那样加随机后缀。取而代之的安全措施是：
+            //   - 先用 O_EXCL 尝试创建（不存在时创建，已存在则走「打开既有文件」）；
+            //   - 打开既有文件前用 symlink_metadata 判定：命中符号链接直接拒绝
+            //     （原实现 `create(true)` 会跟随符号链接，把锁加到库外任意文件上）。
+            let f = match std::fs::OpenOptions::new()
+                .create_new(true)
                 .write(true)
                 .open(&lock_path)
-                .map_err(|e| format!("open lock file error: {e}"))?;
+            {
+                Ok(fh) => fh,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if hardening::is_symlink(&lock_path) {
+                        return Err("锁文件路径是符号链接，已拒绝".to_string());
+                    }
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&lock_path)
+                        .map_err(|e| format!("open lock file error: {e}"))?
+                }
+                Err(e) => return Err(format!("open lock file error: {e}")),
+            };
             f.lock_exclusive()
                 .map_err(|e| format!("lock_exclusive error: {e}"))?;
             Ok(f)
@@ -4517,8 +5148,80 @@ struct OfficeToPdfResult {
   message: Option<String>,
 }
 
-fn office_preview_cache_root() -> std::path::PathBuf {
-  std::env::temp_dir().join("flymd-office-preview")
+/// Office 预览缓存根：放在**应用 cache 目录**下（0700），不再放 temp_dir()。
+///
+/// 原因：temp_dir() 在 Linux 上就是 /tmp —— 预览产物是用户文档的转换结果，
+/// 放在那儿同机其它用户可读；而且旧实现把整个 temp_dir() 当「应用内部路径」，
+/// 等于让库范围校验对 /tmp 整体放行。
+fn office_preview_cache_root(app: &tauri::AppHandle) -> std::path::PathBuf {
+  let base = app
+    .path()
+    .cache_dir()
+    .unwrap_or_else(|_| std::env::temp_dir().join("flymd"));
+  base.join("office-preview")
+}
+
+/// 缓存目录以 0700 创建：预览产物不该被同机其它用户读到。
+fn ensure_cache_dir_0700(dir: &std::path::Path) -> std::io::Result<()> {
+  std::fs::create_dir_all(dir)?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = std::fs::metadata(dir) {
+      let mut perm = md.permissions();
+      perm.set_mode(0o700);
+      let _ = std::fs::set_permissions(dir, perm);
+    }
+  }
+  Ok(())
+}
+
+/// Office 预览缓存上限：条目数 + 总体积。
+/// 缓存键含 mtime，每次编辑都会换新目录 —— 没有淘汰缓存就会无限增长。
+const OFFICE_CACHE_MAX_ENTRIES: usize = 32;
+const OFFICE_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 淘汰 Office 预览缓存：超限时按 mtime 从旧到新删除整目录。
+fn prune_office_cache(root: &std::path::Path) {
+  let Ok(entries) = std::fs::read_dir(root) else { return };
+  let mut dirs: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
+  let mut total: u64 = 0;
+  for entry in entries.flatten() {
+    let path = entry.path();
+    let Ok(md) = entry.metadata() else { continue };
+    if !md.is_dir() { continue; }
+    // LibreOffice 的 UserInstallation profile 不是预览缓存，别删
+    if entry.file_name() == std::ffi::OsStr::new("lo-profile") { continue; }
+    let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let size = dir_size(&path);
+    total += size;
+    dirs.push((mtime, path, size));
+  }
+  dirs.sort_by_key(|(t, _, _)| *t);
+  let mut count = dirs.len();
+  for (_, path, size) in dirs {
+    let over_entries = count > OFFICE_CACHE_MAX_ENTRIES;
+    let over_bytes = total > OFFICE_CACHE_MAX_BYTES;
+    if !over_entries && !over_bytes { break; }
+    let _ = std::fs::remove_dir_all(&path);
+    total = total.saturating_sub(size);
+    count -= 1;
+  }
+}
+
+/// 目录总字节数（best effort，读不进去的按 0 计）。
+fn dir_size(dir: &std::path::Path) -> u64 {
+  let mut total = 0u64;
+  let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+  for entry in entries.flatten() {
+    let Ok(md) = entry.metadata() else { continue };
+    if md.is_dir() {
+      total += dir_size(&entry.path());
+    } else {
+      total += md.len();
+    }
+  }
+  total
 }
 
 // 缓存键：源文件绝对路径 + mtime；同一文件内容变化（mtime 变）即换目录，避免误用旧副本
@@ -4628,7 +5331,13 @@ async fn office_probe() -> Result<OfficeProbeResult, String> {
 // 供前端标签系统在"打开前"按产物路径去重，命中已有预览标签时直接激活，
 // 避免先新建空标签再关闭的闪烁
 #[tauri::command]
-async fn office_preview_cache_path(path: String) -> Result<Option<String>, String> {
+async fn office_preview_cache_path(
+  path: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+  ensure_path_in_library_scope(&path, &state, &app)?;
+  let cache_root = office_preview_cache_root(&app);
   tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
     let Ok(src) = office_source_abs(&path) else {
       return Ok(None);
@@ -4636,7 +5345,7 @@ async fn office_preview_cache_path(path: String) -> Result<Option<String>, Strin
     let mtime = file_mtime_ms(&src).unwrap_or(0);
     let key = office_cache_key(&src, mtime);
     let stem = office_doc_stem(&src);
-    let cache_dir = office_preview_cache_root().join(key);
+    let cache_dir = cache_root.join(key);
     for ext in ["md", "pdf"] {
       let target = cache_dir.join(format!("{stem}.{ext}"));
       if target.exists() {
@@ -4651,7 +5360,15 @@ async fn office_preview_cache_path(path: String) -> Result<Option<String>, Strin
 
 // docx → Markdown（优先 pandoc -t gfm；无 pandoc 时返回 fallback 让前端走 mammoth）
 #[tauri::command]
-async fn docx_to_markdown(path: String) -> Result<DocxToMarkdownResult, String> {
+async fn docx_to_markdown(
+  path: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<DocxToMarkdownResult, String> {
+  // 库范围校验：转换命令读源文件并把结果写到缓存目录，
+  // 不校验就等于允许任意路径被转换（外发到第三方转换器/缓存）。
+  ensure_path_in_library_scope(&path, &state, &app)?;
+  let cache_root = office_preview_cache_root(&app);
   let src = office_source_abs(&path)?;
   let ext = src
     .extension()
@@ -4671,7 +5388,7 @@ async fn docx_to_markdown(path: String) -> Result<DocxToMarkdownResult, String> 
     let mtime = file_mtime_ms(&src).unwrap_or(0);
     let key = office_cache_key(&src, mtime);
     let stem = office_doc_stem(&src);
-    let cache_dir = office_preview_cache_root().join(key);
+    let cache_dir = cache_root.join(key);
     let target = cache_dir.join(format!("{stem}.md"));
 
     if target.exists() {
@@ -4688,7 +5405,9 @@ async fn docx_to_markdown(path: String) -> Result<DocxToMarkdownResult, String> 
       });
     }
 
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+    // 淘汰旧缓存（缓存键含 mtime，每次编辑都换新目录，必须有上限）
+    prune_office_cache(&cache_root);
+    if let Err(e) = ensure_cache_dir_0700(&cache_dir) {
       return Ok(DocxToMarkdownResult {
         status: "error".into(),
         cache_path: None,
@@ -4761,7 +5480,13 @@ async fn docx_to_markdown(path: String) -> Result<DocxToMarkdownResult, String> 
 
 // Office（.doc/.docx）→ PDF，供 .doc 预览使用；必须系统装有 LibreOffice
 #[tauri::command]
-async fn office_to_pdf(path: String) -> Result<OfficeToPdfResult, String> {
+async fn office_to_pdf(
+  path: String,
+  state: State<'_, AppState>,
+  app: tauri::AppHandle,
+) -> Result<OfficeToPdfResult, String> {
+  ensure_path_in_library_scope(&path, &state, &app)?;
+  let cache_root = office_preview_cache_root(&app);
   let src = office_source_abs(&path)?;
   let ext = src
     .extension()
@@ -4781,7 +5506,7 @@ async fn office_to_pdf(path: String) -> Result<OfficeToPdfResult, String> {
     let mtime = file_mtime_ms(&src).unwrap_or(0);
     let key = office_cache_key(&src, mtime);
     let stem = office_doc_stem(&src);
-    let cache_dir = office_preview_cache_root().join(key);
+    let cache_dir = cache_root.join(key);
     let target = cache_dir.join(format!("{stem}.pdf"));
 
     if target.exists() {
@@ -4808,7 +5533,9 @@ async fn office_to_pdf(path: String) -> Result<OfficeToPdfResult, String> {
       });
     };
 
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+    // 淘汰旧缓存（缓存键含 mtime，每次编辑都换新目录，必须有上限）
+    prune_office_cache(&cache_root);
+    if let Err(e) = ensure_cache_dir_0700(&cache_dir) {
       return Ok(OfficeToPdfResult {
         status: "error".into(),
         pdf_path: None,
@@ -4817,7 +5544,7 @@ async fn office_to_pdf(path: String) -> Result<OfficeToPdfResult, String> {
       });
     }
 
-    let profile_dir = office_preview_cache_root().join("lo-profile");
+    let profile_dir = cache_root.join("lo-profile");
     let _ = std::fs::create_dir_all(&profile_dir);
     let profile_url = lo_user_installation_url(&profile_dir);
 
@@ -5047,10 +5774,133 @@ async fn get_pending_open_path(state: State<'_, PendingOpenPath>) -> Result<Opti
   }
 }
 
+/// 删除操作的可信根集合（2026-12 安全审计 R-1.2）。
+///
+/// 四条不变量：
+///   1. 集合成员一律以**已解析符号链接的规范化路径**存入；比较采用
+///      「规范前缀 + 组件边界」匹配（`/lib` 不得匹配 `/library`）。
+///   2. `open_paths` 存的是**单个文件**；「位于某根之内」对文件根仅当
+///      **等于该文件本身**才成立，不得据此删除兄弟文件。
+///   3. 集合的全部插入入口都不接受渲染层提供的值：库根只由
+///      pick_library_root（原生对话框）写入，open_paths 只由 OS 打开事件 /
+///      文件对话框写入。调用方传入的 `root` 降级为**收窄**约束，
+///      且不得用于扩大集合。
+///   4. 授权生命周期为会话级（不持久化）：每次会话从当前 state 重新计算。
+struct TrustedDeleteRoots {
+  /// 库根（目录）。递归授权该目录下的删除。
+  library_root: Option<std::path::PathBuf>,
+  /// 无库启动期登记的单个文件。只能删除这些文件本身。
+  open_files: Vec<std::path::PathBuf>,
+}
+
+impl TrustedDeleteRoots {
+  fn from_state(state: &AppState) -> TrustedDeleteRoots {
+    let library_root = state
+      .library_root
+      .lock()
+      .ok()
+      .and_then(|g| g.clone());
+    let open_files = state
+      .open_paths
+      .lock()
+      .map(|p| p.clone())
+      .unwrap_or_default();
+    TrustedDeleteRoots {
+      library_root,
+      open_files,
+    }
+  }
+
+  /// 目标是否落在可信根之内。
+  ///
+  /// 目录根：组件级前缀匹配（子路径成立、根本身不成立——根不能被删）。
+  /// 文件根：**只有完全相等**才成立（否则 `/a.md` 的授权会牵连 `/b.md`）。
+  fn covers_target(&self, target: &std::path::Path) -> bool {
+    if let Some(root) = &self.library_root {
+      if hardening::path_is_within(root, target) && target != root {
+        return true;
+      }
+    }
+    self.open_files.iter().any(|f| f == target)
+  }
+
+  /// 调用方传入的 `root` 是否本身可信。
+  ///
+  /// root 只能**收窄**范围：它必须落在可信根之内，否则拒绝。
+  /// 对文件根而言 root 只能是那个文件本身。
+  fn covers_root(&self, root: &std::path::Path) -> bool {
+    if let Some(lib) = &self.library_root {
+      if hardening::path_is_within(lib, root) {
+        return true;
+      }
+    }
+    self.open_files.iter().any(|f| f == root)
+  }
+}
+
+/// 删除前的统一校验：目标必须落在可信根集合内，且调用方给的 `root`
+/// 自身也必须可信（只能收窄，不能扩权）。
+///
+/// `root` 为空时退化为「只用可信根集合」：此时仍然拒绝库外路径。
+fn ensure_delete_allowed(
+  state: &AppState,
+  root: &str,
+  path: &str,
+) -> Result<(), String> {
+  // FLYMD_TRUSTED_DELETE_ROOT=0 → 退回旧行为（只看命令入参 root）。
+  // 默认开启：可信根来自 state（库根 / 用户登记的文件），不是来自命令入参。
+  if !hardening::flag_enabled(hardening::FLAG_TRUSTED_DELETE_ROOT, true) {
+    return ensure_inside_root(root, path);
+  }
+  let roots = TrustedDeleteRoots::from_state(state);
+  let target = std::path::PathBuf::from(path);
+  if !target.is_absolute() {
+    return Err(format!("拒绝操作非绝对路径: {path}"));
+  }
+  // 目标可能已不存在（删除操作本就是如此）：规范化父目录 + 拼回文件名。
+  let target_canon = hardening::canonicalize_target(&target)?;
+
+  // root 收窄：root 自身必须在可信根内。
+  let root_canon = if root.trim().is_empty() {
+    None
+  } else {
+    let rp = std::path::PathBuf::from(root);
+    if !rp.is_absolute() {
+      return Err(format!("root 必须是绝对路径: {root}"));
+    }
+    let rc = hardening::canonicalize_target(&rp)?;
+    if !roots.covers_root(&rc) {
+      return Err(format!("root 不在可信根集合内，已拒绝操作: {root}"));
+    }
+    Some(rc)
+  };
+
+  // 目标必须被可信根覆盖。
+  if !roots.covers_target(&target_canon) {
+    return Err(format!("拒绝操作库外路径: {path}"));
+  }
+  // root 存在时，目标还必须落在 root 之内（root 只收窄，不扩权）。
+  if let Some(rc) = root_canon {
+    if !hardening::path_is_within(&rc, &target_canon) {
+      return Err(format!("拒绝操作库外路径: {path}"));
+    }
+    if rc == target_canon {
+      // root 本身是**目录** → 不允许把整个根删掉（删掉库根等于删掉整个库）。
+      // root 本身是**文件** → 目标就是它自己，这正是「删除这个已登记文件」的语义，
+      // 必须放行（无库启动期登记的单文件就是这么用的）。
+      if rc.is_dir() {
+        return Err("拒绝删除根目录本身".into());
+      }
+    }
+  }
+  Ok(())
+}
+
 #[tauri::command]
-async fn move_to_trash(path: String, root: String) -> Result<(), String> {
-  // 越权防护：root 必填，任何删除都强制校验（见 ensure_inside_root）。
-  ensure_inside_root(&root, &path)?;
+async fn move_to_trash(path: String, root: String, state: State<'_, AppState>) -> Result<(), String> {
+  // 越权防护：删除目标必须落在**可信根集合**内（库根 / 用户显式登记的文件），
+  // 调用方给的 root 只能收窄范围（见 ensure_delete_allowed）。
+  ensure_delete_allowed(&state, &root, &path)?;
   // 使用 trash crate 跨平台移动到回收站
   tauri::async_runtime::spawn_blocking(move || {
     trash::delete(path).map_err(|e| format!("move_to_trash error: {e}"))
@@ -5061,10 +5911,10 @@ async fn move_to_trash(path: String, root: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn force_remove_path(path: String, root: String) -> Result<(), String> {
+async fn force_remove_path(path: String, root: String, state: State<'_, AppState>) -> Result<(), String> {
   use std::fs;
-  // 越权防护：root 必填，任何删除都强制校验（同 move_to_trash）
-  ensure_inside_root(&root, &path)?;
+  // 越权防护：同 move_to_trash —— 可信根来自 state，不是来自命令入参。
+  ensure_delete_allowed(&state, &root, &path)?;
   let pathbuf = std::path::PathBuf::from(path);
   tauri::async_runtime::spawn_blocking(move || {
     if pathbuf.is_dir() {
@@ -5902,5 +6752,349 @@ mod any_path_guard_tests {
     assert!(validate_any_path_arg("/tmp/a\rb").is_err());
     assert!(validate_any_path_arg("/tmp/a\u{7f}b").is_err());
     assert!(validate_any_path_arg("/tmp/a\u{1f}b").is_err());
+  }
+}
+
+// ============================================================
+// 2026-12 安全审计 R-1.x 的单测
+// ============================================================
+
+#[cfg(test)]
+mod security_hardening_tests {
+  use super::*;
+
+  fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let base = std::env::temp_dir().join(format!(
+      "flymd-sec-test-{}-{}",
+      tag,
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    base
+  }
+
+  fn make_state(library_root: Option<std::path::PathBuf>, open_paths: Vec<std::path::PathBuf>) -> AppState {
+    AppState {
+      window_shown: std::sync::atomic::AtomicBool::new(false),
+      library_root: std::sync::Arc::new(std::sync::Mutex::new(library_root)),
+      authorized_roots: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+      open_paths: std::sync::Arc::new(std::sync::Mutex::new(open_paths)),
+      http: reqwest::Client::builder().build().unwrap(),
+      http_xmlrpc: reqwest::Client::builder().build().unwrap(),
+      http_piclist: reqwest::Client::builder().build().unwrap(),
+      http_imgla: reqwest::Client::builder().build().unwrap(),
+      http_ai_novel: reqwest::Client::builder().build().unwrap(),
+      s3_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+      verified_installs: std::sync::Mutex::new(std::collections::HashMap::new()),
+      pending_assets: std::sync::Mutex::new(std::collections::HashMap::new()),
+    }
+  }
+
+  // ---------- R-1.1：目标不存在时的规范化 ----------
+
+  #[test]
+  fn canonicalize_target_existing_file() {
+    let base = tmpdir("canon-exist");
+    let f = base.join("a.md");
+    std::fs::write(&f, "x").unwrap();
+    let c = hardening::canonicalize_target(&f).unwrap();
+    assert_eq!(c, std::fs::canonicalize(&f).unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn canonicalize_target_missing_file_uses_parent() {
+    let base = tmpdir("canon-missing");
+    let f = base.join("new.md");
+    // 目标不存在 → 规范化父目录 + 拼回文件名
+    let c = hardening::canonicalize_target(&f).unwrap();
+    assert_eq!(c, std::fs::canonicalize(&base).unwrap().join("new.md"));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn canonicalize_target_missing_parent_fails() {
+    let base = tmpdir("canon-missing-parent");
+    let f = base.join("nope").join("new.md");
+    // 父目录不存在 → 拒绝
+    assert!(hardening::canonicalize_target(&f).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn canonicalize_target_blocks_symlink_escape() {
+    use std::os::unix::fs::symlink;
+    let base = tmpdir("canon-symlink");
+    let outside = tmpdir("canon-symlink-out");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "s3cret").unwrap();
+    let link = base.join("link.md");
+    symlink(&secret, &link).unwrap();
+    // 符号链接被解析到库外 → 规范化结果落在 outside，不在 base 内
+    let c = hardening::canonicalize_target(&link).unwrap();
+    assert!(!c.starts_with(std::fs::canonicalize(&base).unwrap()));
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn canonicalize_target_rejects_dotdot_escape() {
+    let base = tmpdir("canon-dotdot");
+    let outside = tmpdir("canon-dotdot-out");
+    let f = base.join("..").join(outside.file_name().unwrap()).join("x.md");
+    // .. 被父目录规范化吸收 → 结果仍指向库外，调用方的 starts_with 判定会拒绝
+    let c = hardening::canonicalize_target(&f).unwrap();
+    assert!(!c.starts_with(std::fs::canonicalize(&base).unwrap()));
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
+  }
+
+  // ---------- R-1.2：删除可信根 ----------
+
+  #[test]
+  fn delete_root_slash_cannot_delete_outside_library() {
+    let base = tmpdir("del-root-slash");
+    let lib = base.join("lib");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let state = make_state(Some(lib.clone()), Vec::new());
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "x").unwrap();
+
+    // root="/" 是普通命令入参，不能用来扩权
+    let err = ensure_delete_allowed(&state, "/", &victim.to_string_lossy());
+    assert!(err.is_err(), "root=/ 不应允许删除库外路径: {err:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn delete_inside_library_is_allowed() {
+    let base = tmpdir("del-inside");
+    let lib = base.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let state = make_state(Some(lib.clone()), Vec::new());
+    let target = lib.join("note.md");
+    std::fs::write(&target, "x").unwrap();
+    let r = ensure_delete_allowed(&state, &lib.to_string_lossy(), &target.to_string_lossy());
+    assert!(r.is_ok(), "库内路径应允许删除: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn delete_file_root_cannot_delete_sibling() {
+    let base = tmpdir("del-file-root");
+    let lib = base.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let a = lib.join("a.md");
+    let b = lib.join("b.md");
+    std::fs::write(&a, "x").unwrap();
+    std::fs::write(&b, "x").unwrap();
+    // 只有 a.md 被显式登记（无库启动期的 open_paths）
+    let state = make_state(None, vec![std::fs::canonicalize(&a).unwrap()]);
+
+    // 删除 a.md 本身 → 允许
+    let r = ensure_delete_allowed(&state, &a.to_string_lossy(), &a.to_string_lossy());
+    assert!(r.is_ok(), "已登记文件应允许删除: {r:?}");
+
+    // 用 a.md 当 root 去删兄弟文件 b.md → 拒绝
+    let r2 = ensure_delete_allowed(&state, &a.to_string_lossy(), &b.to_string_lossy());
+    assert!(r2.is_err(), "文件根不得删除兄弟文件: {r2:?}");
+
+    // 直接删未登记的 b.md（无 root）→ 拒绝
+    let r3 = ensure_delete_allowed(&state, "", &b.to_string_lossy());
+    assert!(r3.is_err(), "未登记文件不得删除: {r3:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn delete_rejects_root_outside_trusted_set() {
+    let base = tmpdir("del-root-outside");
+    let lib = base.join("lib");
+    let other = base.join("other");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let state = make_state(Some(lib.clone()), Vec::new());
+    let target = other.join("x.txt");
+    std::fs::write(&target, "x").unwrap();
+    // root 本身不在可信根内 → 拒绝
+    let r = ensure_delete_allowed(&state, &other.to_string_lossy(), &target.to_string_lossy());
+    assert!(r.is_err(), "root 必须在可信根内: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn delete_rejects_library_root_itself() {
+    let base = tmpdir("del-root-itself");
+    let lib = base.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let state = make_state(Some(lib.clone()), Vec::new());
+    let r = ensure_delete_allowed(&state, &lib.to_string_lossy(), &lib.to_string_lossy());
+    assert!(r.is_err(), "不应允许删除库根本身: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn trusted_delete_roots_cover_target_semantics() {
+    // 目录根：组件级匹配，/library 不算在内；根本身不可删
+    let dir_roots = TrustedDeleteRoots {
+      library_root: Some(std::path::PathBuf::from("/lib")),
+      open_files: Vec::new(),
+    };
+    assert!(dir_roots.covers_target(std::path::Path::new("/lib/b.md")));
+    assert!(!dir_roots.covers_target(std::path::Path::new("/library/b.md")));
+    assert!(!dir_roots.covers_target(std::path::Path::new("/lib")));
+
+    // 文件根：只有完全相等才成立（不得据此删除兄弟文件）
+    let file_roots = TrustedDeleteRoots {
+      library_root: None,
+      open_files: vec![std::path::PathBuf::from("/lib/a.md")],
+    };
+    assert!(file_roots.covers_target(std::path::Path::new("/lib/a.md")));
+    assert!(!file_roots.covers_target(std::path::Path::new("/lib/b.md")));
+    assert!(!file_roots.covers_target(std::path::Path::new("/lib")));
+  }
+
+  // ---------- R-1.8：旁路文件不跟随符号链接 ----------
+
+  #[cfg(unix)]
+  #[test]
+  fn sidecar_create_does_not_follow_symlink() {
+    use std::os::unix::fs::symlink;
+    let base = tmpdir("sidecar");
+    let outside = tmpdir("sidecar-out");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "original").unwrap();
+    // 预置符号链接：sidecar 名字指向库外的 victim
+    let link = base.join("note.md.tmp");
+    symlink(&victim, &link).unwrap();
+
+    // create_exclusive_sidecar 用随机后缀，理论上不会命中这个链接；
+    // 这里直接验证：即使链接存在，create_new 也不会写到链接目标。
+    let (path, _f) = create_exclusive_sidecar(&base.join("note.md.tmp")).unwrap();
+    assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+    // victim 内容未被改写
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn sidecar_symlink_is_detected_and_rejected() {
+    use std::os::unix::fs::symlink;
+    let base = tmpdir("sidecar-sym");
+    let outside = tmpdir("sidecar-sym-out");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "original").unwrap();
+    let link = base.join("x.lock");
+    symlink(&victim, &link).unwrap();
+    assert!(hardening::is_symlink(&link), "符号链接应被识别");
+    // 直接以链接名创建（O_EXCL）→ 失败，不会跟随
+    let r = std::fs::OpenOptions::new().create_new(true).write(true).open(&link);
+    assert!(r.is_err(), "O_EXCL 不应跟随符号链接创建成功");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
+  }
+
+  #[test]
+  fn sidecar_created_with_random_suffix() {
+    let base = tmpdir("sidecar-random");
+    let (p1, _f1) = create_exclusive_sidecar(&base.join("x.md.tmp")).unwrap();
+    let (p2, _f2) = create_exclusive_sidecar(&base.join("x.md.tmp")).unwrap();
+    assert_ne!(p1, p2, "两次创建必须得到不同路径（并发不互相截断）");
+    assert!(p1.exists() && p2.exists());
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  // ---------- flag 解析（委托 hardening 模块） ----------
+
+  #[test]
+  fn feature_flags_parse() {
+    // 0/false/off/no = 关
+    for v in ["0", "false", "off", "no", "OFF"] {
+      assert!(!hardening::parse_flag_value(Some(v), true));
+    }
+    // 其余 = 开
+    for v in ["1", "true", "on", "yes"] {
+      assert!(hardening::parse_flag_value(Some(v), false));
+    }
+    // 未设置 → 默认值
+    assert!(hardening::parse_flag_value(None, true));
+    assert!(!hardening::parse_flag_value(None, false));
+  }
+
+  #[test]
+  fn implausible_library_root_is_rejected() {
+    // 文件系统根
+    assert!(is_implausible_library_root(std::path::Path::new("/")));
+    // 临时目录根
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert!(is_implausible_library_root(&tmp));
+    // 普通目录不应被拒
+    let base = tmpdir("implausible");
+    assert!(!is_implausible_library_root(&base));
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn delete_flag_controls_trusted_root_mode() {
+    // 默认（flag 未设置）→ 走可信根模式：root="/" 不能删除库外路径
+    let base = tmpdir("del-flag");
+    let lib = base.join("lib");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let state = make_state(Some(lib.clone()), Vec::new());
+    let victim = outside.join("v.txt");
+    std::fs::write(&victim, "x").unwrap();
+    let r = ensure_delete_allowed(&state, "/", &victim.to_string_lossy());
+    assert!(r.is_err(), "可信根模式下 root=/ 不应放行: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  // ---------- R-1.7：ImgLa 分页 URL ----------
+
+  #[test]
+  fn imgla_next_page_never_leaves_base_origin() {
+    // 绝对 URL → 只取 path/query 重新按 base 拼
+    let r = imgla_next_page("https://img.example.com", "https://evil.com/steal?x=1").unwrap();
+    assert!(r.starts_with("https://img.example.com/"), "应同源: {r}");
+    assert!(!r.contains("evil.com"), "不应跳到其它主机: {r}");
+    // 相对 URL → 按 base 拼
+    let r2 = imgla_next_page("https://img.example.com", "/api/v1/albums?page=2").unwrap();
+    assert_eq!(r2, "https://img.example.com/api/v1/albums?page=2");
+    // 空 / null → None
+    assert!(imgla_next_page("https://img.example.com", "").is_none());
+    assert!(imgla_next_page("https://img.example.com", "null").is_none());
+    // 路径穿越 → 拒绝
+    assert!(imgla_next_page("https://img.example.com", "../../etc/passwd").is_none());
+  }
+
+  // ---------- R-1.5 / R-1.6：目标校验 ----------
+
+  #[test]
+  fn piclist_loopback_requires_allowlist() {
+    // 默认（白名单为空）→ 拒绝
+    assert!(validate_piclist_url("http://127.0.0.1:36602").is_err());
+    // 云元数据主机 → 拒绝
+    assert!(validate_piclist_url("http://169.254.169.254").is_err());
+    assert!(validate_piclist_url("http://metadata.google.internal").is_err());
+    // https 公网 → 允许
+    assert!(validate_piclist_url("https://piclist.example.com").is_ok());
+  }
+
+  #[test]
+  fn service_base_validation_applies() {
+    // 空 → 拒绝
+    assert!(validate_service_base("", ENV_PRIVATE_ENDPOINT_HOSTS).is_err());
+    // 非 http(s) → 拒绝
+    assert!(validate_service_base("ftp://example.com", ENV_PRIVATE_ENDPOINT_HOSTS).is_err());
+    // https → 允许
+    assert!(validate_service_base("https://s3.example.com", ENV_PRIVATE_ENDPOINT_HOSTS).is_ok());
   }
 }

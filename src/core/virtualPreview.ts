@@ -5,6 +5,10 @@ import { renderMarkdownBlock } from './markdownBlocks'
 const MIN_OVERSCAN_PX = 1200
 const MAX_MOUNTED_BLOCKS = 400
 const OVERSIZED_CHUNK_CHARS = 64 * 1024
+// perf F-1.8：批量消毒的批大小。
+// 逐块 await 时每个块都要过一遍 microtask 队列（sanitizePreviewHtml 是 async），
+// 一次挂载上百块时排队开销可观。分批 Promise.all 把等待合并成一轮。
+const SANITIZE_BATCH_SIZE = 20
 
 export interface VirtualPreviewDeps {
   md: MarkdownIt
@@ -43,6 +47,9 @@ export class VirtualPreview {
   private findTerm = ''
   private findIndex = -1
   private findOffsets: number[] = []
+  // perf F-1.8：整篇小写副本缓存（仅在 source 变化时重算）
+  private lowerSource = ''
+  private lowerSourceFor = ''
   private lastScrollAt = 0
   private readonly onScroll = () => {
     this.lastScrollAt = performance.now()
@@ -242,6 +249,9 @@ export class VirtualPreview {
       if (key && !existing.has(key)) existing.set(key, el)
     }
     const wrappers: HTMLElement[] = []
+    // perf F-1.8：需要消毒的块先收集，再分批并发消毒后统一回填。
+    // 原来每块一次 await，N 块就是 N 轮 microtask 排队。
+    const pending: Array<{ wrapper: HTMLElement; block: MarkdownBlock }> = []
 
     for (let i = range.start; i < range.end; i++) {
       const block = model.blocks[i]
@@ -268,9 +278,21 @@ export class VirtualPreview {
       if (block.oversized) {
         this.mountOversizedBlock(wrapper, block, model)
       } else {
-        const html = await this.deps.sanitize(renderMarkdownBlock(model, block, this.deps.md))
-        if (generation !== this.generation || seq !== this.renderSeq) return
-        wrapper.innerHTML = html
+        pending.push({ wrapper, block })
+      }
+      wrappers.push(wrapper)
+    }
+
+    // 分批并发消毒：每批 SANITIZE_BATCH_SIZE 块
+    for (let start = 0; start < pending.length; start += SANITIZE_BATCH_SIZE) {
+      const batch = pending.slice(start, start + SANITIZE_BATCH_SIZE)
+      const htmls = await Promise.all(
+        batch.map(item => this.deps.sanitize(renderMarkdownBlock(model, item.block, this.deps.md))),
+      )
+      if (generation !== this.generation || seq !== this.renderSeq) return
+      for (let k = 0; k < batch.length; k++) {
+        const { wrapper, block } = batch[k]
+        wrapper.innerHTML = htmls[k]
         const heading = headingByBlock.get(block.index)
         if (heading) wrapper.querySelector('h1,h2,h3,h4,h5,h6')?.setAttribute('id', heading.id)
         const boxes = Array.from(wrapper.querySelectorAll<HTMLInputElement>('input.task-list-item-checkbox'))
@@ -279,7 +301,6 @@ export class VirtualPreview {
           box.dataset.taskId = String(block.taskStart + index)
         })
       }
-      wrappers.push(wrapper)
     }
 
     if (generation !== this.generation || seq !== this.renderSeq) return
@@ -420,7 +441,18 @@ export class VirtualPreview {
 
   private collectFindOffsets(term: string, caseSensitive: boolean): number[] {
     const source = this.model?.source || ''
-    const haystack = caseSensitive ? source : source.toLowerCase()
+    // perf F-1.8：非大小写敏感时缓存整篇的小写副本，
+    // 避免每次查找都分配一份与全文等长的小写字符串。
+    let haystack: string
+    if (caseSensitive) {
+      haystack = source
+    } else {
+      if (this.lowerSourceFor !== source) {
+        this.lowerSource = source.toLowerCase()
+        this.lowerSourceFor = source
+      }
+      haystack = this.lowerSource
+    }
     const needle = caseSensitive ? term : term.toLowerCase()
     const offsets: number[] = []
     let index = 0
@@ -429,6 +461,40 @@ export class VirtualPreview {
       index += needle.length
     }
     return offsets
+  }
+
+  /**
+   * 按 sourceStart 二分查找命中偏移所属的块（perf F-1.8）。
+   *
+   * blocks 的 sourceStart 按文档顺序单调递增（markdownBlocks 按 token 顺序切块），
+   * 因此可以二分定位，而不必对全量 blocks 做 findIndex 线性扫描。
+   * 命中位置落在块区间 [sourceStart, sourceEnd) 内即认为属于该块；
+   * 找不到时回退到最后一个块（与原 findIndex 返回 -1 时的行为保持一致的兜底）。
+   */
+  private findBlockIndexByOffset(offset: number): number {
+    const blocks = this.model?.blocks
+    if (!blocks || !blocks.length) return -1
+    let low = 0
+    let high = blocks.length - 1
+    let candidate = -1
+    while (low <= high) {
+      const mid = (low + high) >> 1
+      if (blocks[mid].sourceStart <= offset) {
+        candidate = mid
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    if (candidate < 0) return -1
+    const block = blocks[candidate]
+    if (offset >= block.sourceStart && offset < block.sourceEnd) return candidate
+    // 命中位置可能落在块间隙（块边界之间不属于任何块），继续向前找
+    for (let i = candidate - 1; i >= 0; i--) {
+      const prev = blocks[i]
+      if (offset >= prev.sourceStart && offset < prev.sourceEnd) return i
+    }
+    return -1
   }
 
   async find(term: string, caseSensitive: boolean, forward: boolean): Promise<VirtualFindResult> {
@@ -448,7 +514,7 @@ export class VirtualPreview {
     for (let attempts = 0; attempts < total; attempts++) {
       this.findIndex = next
       const offset = this.findOffsets[next]
-      const blockIndex = model.blocks.findIndex(block => offset >= block.sourceStart && offset < block.sourceEnd)
+      const blockIndex = this.findBlockIndexByOffset(offset)
       if (blockIndex >= 0) {
         const block = model.blocks[blockIndex]
         const ratio = Math.max(0, Math.min(1, (offset - block.sourceStart) / Math.max(1, block.sourceEnd - block.sourceStart)))

@@ -1,6 +1,6 @@
 [package]
 name = "flymd"
-version = "2.2.2"
+version = "2.3.0"
 description = "飞速 Markdown 编辑器"
 authors = ["flymd"]
 license = "GPL-3.0"
@@ -21,7 +21,7 @@ tauri-plugin-window-state = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-http = { version = "2", features = ["unsafe-headers"] }
 tauri-plugin-clipboard-manager = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "fs", "io-util"] }
 percent-encoding = "2"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }

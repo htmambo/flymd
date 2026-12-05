@@ -17,6 +17,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { requireAdmin } from "../plugins/auth.js";
 import { sendError, sendOk } from "../../utils/http.js";
+import { validateBaseUrlWithDns } from "../../services/rag/ssrf.js";
 
 const providerSchema = z.object({
   protocol: z.enum(["openai", "anthropic", "ollama", "generic-openai"]),
@@ -82,6 +83,16 @@ export async function registerAiAdminRoutes(app: FastifyInstance) {
       if (!ID_REGEX.test(params.id)) return sendError(reply, 400, "ID 非法(仅字母数字 _-)");
       const parsed = providerSchema.safeParse(request.body);
       if (!parsed.success) return sendError(reply, 400, parsed.error.issues[0]?.message ?? "请求参数错误");
+      // SSRF 纵深防御：admin 才能配 baseUrl,本身不是提权路径;
+      // 但配置里的 baseUrl 会被服务端用于出站请求,因此复用与 RAG embed
+      // 相同的校验(含 DNS 解析 + 逐 IP 黑名单),避免管理员账号被拿下后
+      // 把服务端当作内网代理。
+      if (parsed.data.baseUrl) {
+        const v = await validateBaseUrlWithDns(parsed.data.baseUrl);
+        if (!v.ok) {
+          return sendError(reply, 400, `baseUrl 校验失败:${v.reason}`);
+        }
+      }
       try {
         for (const [k, v] of Object.entries(parsed.data)) {
           if (v === undefined) continue;
@@ -109,11 +120,16 @@ export async function registerAiAdminRoutes(app: FastifyInstance) {
     { preHandler: requireAdmin },
     async (request, reply) => {
       const params = request.params as { id: string };
+      // 校验 id:之前这里直接拼进动态正则(`new RegExp(\`^ai\\.providers\\.${id}\\.[a-z]+$\`)`),
+      // id="x|.*" 这类 payload 会让正则匹配到**其它** provider 的 key,
+      // 实测可一次越界删除 5 条设置。
+      if (!ID_REGEX.test(params.id)) return sendError(reply, 400, "ID 非法(仅字母数字 _-)");
       // 删 ai.providers.<id>.* 全部字段
+      // 用 startsWith 前缀匹配而不是动态正则:前缀匹配天然不会越界。
+      const prefix = `ai.providers.${params.id}.`;
       const all = app.settingsService.list({ category: "ai" });
       for (const s of all) {
-        const m = new RegExp(`^ai\\.providers\\.${params.id}\\.[a-z]+$`).exec(s.key);
-        if (m) app.settingsService.delete(s.key);
+        if (s.key.startsWith(prefix)) app.settingsService.delete(s.key);
       }
       return sendOk(reply, 200, { success: true });
     },

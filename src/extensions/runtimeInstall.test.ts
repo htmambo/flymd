@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const mem = vi.hoisted(() => ({
   writes: [] as Array<{ path: string; data: unknown }>,
+  renames: [] as Array<{ from: string; to: string }>,
   files: new Map<string, string>(),
   dirs: new Map<string, any[]>(),
 }))
@@ -42,6 +43,10 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
     return v
   },
   remove: async () => {},
+  // 安装链路用"暂存目录 → 改名切换"落盘，rename 必须存在（这里只做记账）
+  rename: async (from: string, to: string) => {
+    mem.renames.push({ from, to })
+  },
   exists: async () => false,
 }))
 
@@ -94,6 +99,9 @@ import {
 
 const APP_VERSION = '9.9.9'
 const PLUGINS_PREFIX = 'flymd/plugins/'
+// 安装链路先写暂存目录再改名切换（见 runtime.ts 的 promoteStagedDir）：
+// 暂存目录名以 "." 开头，不可能是合法插件 id，因此不会与真实插件目录撞名。
+const STAGING_PREFIX = 'flymd/plugins/.staging-'
 
 function makeStore() {
   const data = new Map<string, any>()
@@ -115,6 +123,7 @@ function assertAllWritesInside(dirPrefix: string) {
 
 beforeEach(() => {
   mem.writes.length = 0
+  mem.renames.length = 0
   mem.files.clear()
   mem.dirs.clear()
   net.routes.clear()
@@ -188,17 +197,23 @@ describe('installPluginFromGitCore — hostile manifest', () => {
     expect(record.id).toBe('good-plugin')
     expect(record.main).toBe('js/main.js')
     expect(record.dir).toBe(PLUGINS_PREFIX + 'good-plugin')
-    assertAllWritesInside(PLUGINS_PREFIX + 'good-plugin/')
+    // 写入只发生在暂存目录内，且不得越出插件根目录
+    assertAllWritesInside(STAGING_PREFIX)
     expect(net.calls).not.toContain(base + 'escape.png')
     expect(net.calls).not.toContain(base + 'abs.png')
 
     const paths = mem.writes.map((w) => w.path).sort()
     expect(paths).toEqual([
-      PLUGINS_PREFIX + 'good-plugin/img/logo.png',
-      PLUGINS_PREFIX + 'good-plugin/js/main.js',
-      PLUGINS_PREFIX + 'good-plugin/manifest.json',
-      PLUGINS_PREFIX + 'good-plugin/ok.png',
+      STAGING_PREFIX + 'good-plugin/img/logo.png',
+      STAGING_PREFIX + 'good-plugin/js/main.js',
+      STAGING_PREFIX + 'good-plugin/manifest.json',
+      STAGING_PREFIX + 'good-plugin/ok.png',
     ])
+    // 校验通过后才把暂存目录改名为正式目录
+    expect(mem.renames).toContainEqual({
+      from: STAGING_PREFIX + 'good-plugin',
+      to: PLUGINS_PREFIX + 'good-plugin',
+    })
   })
 })
 
@@ -225,14 +240,19 @@ describe('installPluginFromLocalCore — hostile 源目录', () => {
 
     expect(record.id).toBe('local-plugin')
     expect(record.dir).toBe(PLUGINS_PREFIX + 'local-plugin')
-    assertAllWritesInside(PLUGINS_PREFIX + 'local-plugin/')
+    assertAllWritesInside(STAGING_PREFIX)
 
     const paths = mem.writes.map((w) => w.path).sort()
     expect(paths).toEqual([
-      PLUGINS_PREFIX + 'local-plugin/logo.png',
-      PLUGINS_PREFIX + 'local-plugin/main.js',
+      STAGING_PREFIX + 'local-plugin/logo.png',
+      STAGING_PREFIX + 'local-plugin/main.js',
     ])
     expect(paths.some((p) => p.includes('must-not-copy'))).toBe(false)
+    // 复制完成后才改名切换到正式目录
+    expect(mem.renames).toContainEqual({
+      from: STAGING_PREFIX + 'local-plugin',
+      to: PLUGINS_PREFIX + 'local-plugin',
+    })
   })
 
   it('manifest id 含穿越时拒绝且不复制任何文件', async () => {
@@ -294,8 +314,8 @@ describe('安装体积上限', () => {
     })
     expect(record.id).toBe('asset-plugin')
     const paths = mem.writes.map((w) => w.path)
-    expect(paths).toContain(PLUGINS_PREFIX + 'asset-plugin/ok.png')
-    expect(paths).not.toContain(PLUGINS_PREFIX + 'asset-plugin/big.bin')
+    expect(paths).toContain(STAGING_PREFIX + 'asset-plugin/ok.png')
+    expect(paths).not.toContain(STAGING_PREFIX + 'asset-plugin/big.bin')
   })
 
   it('资源条目过多时拒绝', async () => {

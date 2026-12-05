@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "flymd",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "identifier": "com.flymd",
   "build": {
     "beforeDevCommand": "vite",
@@ -22,9 +22,7 @@
             "$DESKTOP/**",
             "$DOCUMENT/**",
             "$DOWNLOAD/**",
-            "$PICTURE/**",
-            "$HOME/**",
-            "**"
+            "$PICTURE/**"
           ]
         }
       },
@@ -78,14 +76,14 @@
             "fs:allow-write",
             "fs:allow-write-file",
             "fs:allow-write-text-file",
-            "fs:allow-home-read-recursive",
-            "fs:allow-home-write-recursive",
-            "fs:allow-desktop-read-recursive",
-            "fs:allow-desktop-write-recursive",
-            "fs:allow-document-read-recursive",
-            "fs:allow-document-write-recursive",
-            "fs:allow-download-read-recursive",
-            "fs:allow-download-write-recursive",
+
+
+
+
+
+
+
+
             "fs:allow-appdata-write-recursive",
             "fs:allow-applocaldata-write-recursive",
             "fs:allow-appconfig-write-recursive",
@@ -95,104 +93,167 @@
             {
               "identifier": "fs:allow-open",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-create",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-mkdir",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-read",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-read-file",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-read-text-file",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-read-dir",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-exists",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-stat",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-watch",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-rename",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-remove",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-copy-file",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-write",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-write-file",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "fs:allow-write-text-file",
               "allow": [
-                "**"
+                "$APPDATA/**",
+                "$APPLOCALDATA/**",
+                "$APPCONFIG/**",
+                "$CACHE/**",
+                "$TEMP/**"
               ]
             },
             {
               "identifier": "http:default",
               "allow": [
-                { "url": "https://*:*" },
-                { "url": "http://*:*" }
+                { "url": "https://*:*" }
               ]
             },
             "clipboard-manager:allow-write-text"

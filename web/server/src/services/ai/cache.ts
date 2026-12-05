@@ -8,6 +8,7 @@
  */
 import type { DatabaseClient } from "../../db/database.js";
 import { shortHash } from "../../utils/crypto.js";
+import { env } from "../../config/env.js";
 import type { ChatRequest, ChatResponse } from "./types.js";
 
 const DEFAULT_TTL_SECONDS = 60 * 60; // 1h
@@ -44,15 +45,22 @@ export class CacheService {
     const usage = resp.usage;
     const promptTokens = usage?.prompt_tokens ?? 0;
     const completionTokens = usage?.completion_tokens ?? 0;
+    const responseJson = JSON.stringify(resp);
+    // 单条大小上限:超限不缓存(写进去也没人读,只会浪费磁盘)
+    if (responseJson.length > env.cacheMaxResponseBytes) {
+      return;
+    }
     try {
       this.db.setCachedResponse(key, {
         model: resp.model || req.model,
         promptHash: key,
-        responseJson: JSON.stringify(resp),
+        responseJson,
         promptTokens,
         completionTokens,
         ttlSeconds: this.ttlSeconds,
       });
+      // 条数上限:超过就淘汰最早的(按 expires_at)
+      this.db.pruneCacheToLimit(env.cacheMaxEntries);
     } catch (e) {
       // 写 cache 失败不影响主流程
       console.error("[CacheService.set] failed:", e);

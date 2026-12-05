@@ -24,6 +24,38 @@ export const PREVIEW_SANITIZE_CONFIG = {
 } as const
 
 /**
+ * 复制消毒配置（浅拷贝 + 数组字段逐个复制）。
+ *
+ * 为什么必须复制：DOMPurify 3.5.1 的 `_parseConfig` 先 `clone(cfg)`（浅拷贝），
+ * 随后 `addToSet(set, cfg.FORBID_TAGS, transformCaseFunc)` 会**原地改写数组元素**
+ * （把 'foreignObject' 改成 'foreignobject'）。浅拷贝让数组引用仍指向原对象，
+ * 于是模块级共享的 PREVIEW_SANITIZE_CONFIG.FORBID_TAGS 会被第三方库悄悄改写：
+ *   - 配置声明的内容与实际生效的内容不再一致（读源码/写断言都会对不上）
+ *   - 顺序相关：谁先调用 sanitize 谁看到被改写后的配置
+ * 复制数组后 DOMPurify 只能改写副本，共享配置保持声明原样。
+ */
+function cloneSanitizeConfig(config: any): any {
+  const out: any = { ...config }
+  for (const key of Object.keys(out)) {
+    const value = out[key]
+    if (Array.isArray(value)) out[key] = value.slice()
+  }
+  return out
+}
+
+/**
+ * 通用消毒入口：用指定配置走一遍 DOMPurify。
+ *
+ * 与 sanitizePreviewWith 的区别：不做 HTML 专属的后处理（checkbox 保留、
+ * target=_blank 补 rel），只做"按配置剥离"。SVG 场景走这里 ——
+ * 预览配置的 FORBID_ATTR:['style'] 会剥掉 mermaid 依赖的行内 fill/stroke，
+ * SVG 需要自己的配置（见 core/mermaidSanitize.ts）。
+ */
+export function sanitizeWithConfig(dompurify: any, html: string, config: any): string {
+  return String(dompurify.sanitize(String(html || ''), cloneSanitizeConfig(config)) || '')
+}
+
+/**
  * 统一的预览消毒入口。
  * 额外策略在**每次调用**的 DOM 上执行，而不是给 DOMPurify 单例挂全局 hook：
  * 同一份 DOMPurify 实例还被剪贴板粘贴、所见模式、更新弹窗复用，全局 hook 会让
@@ -33,7 +65,8 @@ export const PREVIEW_SANITIZE_CONFIG = {
  * 调用方负责在异常时 fail-closed（见 main.ts 的 sanitizePreviewHtml）。
  */
 export function sanitizePreviewWith(dompurify: any, html: string): string {
-  const clean = dompurify.sanitize(html, PREVIEW_SANITIZE_CONFIG as any)
+  // 传副本：DOMPurify 会原地改写配置里的数组元素（见 cloneSanitizeConfig 注释）
+  const clean = dompurify.sanitize(html, cloneSanitizeConfig(PREVIEW_SANITIZE_CONFIG))
   try {
     const tpl = document.createElement('template')
     tpl.innerHTML = clean

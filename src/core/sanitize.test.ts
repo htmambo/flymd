@@ -106,4 +106,26 @@ describe('PREVIEW_SANITIZE_CONFIG', () => {
     expect(out).toContain('data-callout="note"')
     expect(out).not.toContain('display:none')
   })
+
+  // DOMPurify 升级（>=3.4.18）后的默认行为回归：
+  // 项目自己的 FORBID_TAGS / FORBID_ATTR 必须仍然生效，且不与新版本默认剥离行为冲突。
+  it('剥离 foreignObject（SVG 嵌套 HTML）', () => {
+    const out = sanitize('<svg><foreignObject><div>x</div></foreignObject></svg>')
+    expect(out).not.toContain('foreignObject')
+    expect(out).not.toContain('<div>x</div>')
+  })
+
+  it('保留 aria-* 与 data-* 属性', () => {
+    const out = sanitize('<div aria-hidden="true" aria-label="提示" data-callout="note" data-math="x^2">x</div>')
+    expect(out).toContain('aria-hidden="true"')
+    expect(out).toContain('aria-label="提示"')
+    expect(out).toContain('data-callout="note"')
+    expect(out).toContain('data-math="x^2"')
+  })
+
+  it('剥离 <script> 与 onerror 事件属性', () => {
+    const out = sanitize('<script>alert(1)</script><img src="x" onerror="alert(2)">')
+    expect(out).not.toContain('<script')
+    expect(out).not.toContain('onerror')
+  })
 })

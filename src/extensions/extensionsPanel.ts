@@ -12,6 +12,7 @@ import {
   fetchTextSmart,
   getEffectivePluginEnableMap,
   setPluginEnabledScoped,
+  resolvePinnedUpdateSha256,
   type InstalledPlugin,
   type PluginUpdateState,
 } from './runtime'
@@ -50,12 +51,28 @@ let host: ExtensionsPanelHost | null = null
 
 // 安装前风险确认：扩展以应用权限运行（可读写本机文件、访问网络）。
 // 自动更新走 runtime core，不经过这里，避免每次启动弹窗。
-async function confirmInstall(source: string, name?: string): Promise<boolean> {
+//
+// 除了风险提示，还要展示**来源**与**钉死的 SHA-256**：
+// 用户能据此判断"装的是哪一份代码"，并在上游内容变化（安装被拒）时知道该找谁更新索引。
+async function confirmInstall(
+  source: string,
+  name?: string,
+  pinnedSha256?: string,
+): Promise<boolean> {
   if (!host) return false
   const label = name ? `${name} — ${source}` : source
   try {
+    const lines: string[] = []
+    lines.push(t('ext.install.confirmRisk', { source: label }))
+    if (pinnedSha256) {
+      lines.push(t('ext.install.pinnedSha', { sha: pinnedSha256 }))
+    } else {
+      // 没有钉死摘要 = 这次安装无法做跨来源校验，必须说清楚
+      lines.push(t('ext.install.pinnedShaMissing'))
+    }
+    lines.push(t('ext.install.upstreamChanged'))
     return await host.confirmNative(
-      t('ext.install.confirmRisk', { source: label }),
+      lines.join('\n\n'),
       t('ext.install.confirmTitle'),
     )
   } catch {
@@ -430,17 +447,30 @@ function getPluginOrder(id: string, name?: string, bias = 0): number {
   }
 }
 
-// 升级已安装扩展：卸载旧版本并在原位置重装
+// 升级已安装扩展：安装到暂存目录 → 摘要校验通过 → 切换目录
 async function updateInstalledPlugin(p: InstalledPlugin, info: PluginUpdateState): Promise<InstalledPlugin> {
   if (!host) throw new Error('ExtensionsPanelHost 未初始化')
   const enabled = !!p.enabled
   const showInMenuBar =
     typeof p.showInMenuBar === 'boolean' ? p.showInMenuBar : true
+
+  // 更新必须携带**索引钉死的摘要**（跨来源信任锚）。取不到就拒绝更新：
+  // 没有钉死摘要时，安装核心只能退化为 manifest 自声明的 integrity，
+  // 而 manifest 与 main.js 同源同次下载，攻击者控制来源后两者可同时替换。
+  let marketItems: InstallableItem[] = []
+  try {
+    marketItems = await loadInstallablePlugins(false)
+  } catch {
+    marketItems = FALLBACK_INSTALLABLES.slice()
+  }
+  const pinned = resolvePinnedUpdateSha256(p, marketItems)
+
   try { await host.deactivatePlugin(p.id) } catch {}
-  try { await host.removePluginDir(p.dir) } catch {}
+  // 不删旧目录：安装核心负责"先装后切"，失败时旧版本原地保留。
   const rec = await host.installPluginFromGit(info.manifestUrl, {
     enabled,
     showInMenuBar,
+    expectedSha256: pinned,
   })
   try {
     if (enabled) await host.activatePlugin(rec)
@@ -1112,9 +1142,9 @@ export async function refreshExtensionsUI(): Promise<void> {
           const btnInstall = document.createElement('button'); btnInstall.className = 'btn primary'; btnInstall.textContent = t('ext.install.btn')
           btnInstall.addEventListener('click', async () => {
             try {
-              if (!(await confirmInstall(it.install.ref, it.name))) return
-              btnInstall.textContent = t('ext.install.btn') + '...'; (btnInstall as HTMLButtonElement).disabled = true
               const pinned = typeof it.install.sha256 === 'string' ? it.install.sha256 : undefined
+              if (!(await confirmInstall(it.install.ref, it.name, pinned))) return
+              btnInstall.textContent = t('ext.install.btn') + '...'; (btnInstall as HTMLButtonElement).disabled = true
               const rec = await host!.installPluginFromGit(
                 it.install.ref,
                 pinned ? { expectedSha256: pinned } : undefined,

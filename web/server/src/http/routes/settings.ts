@@ -57,6 +57,30 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         return sendError(reply, 400, parsed.error.issues[0]?.message ?? "请求参数错误");
       }
       const params = request.params as { id: string };
+      const target = app.database.findUserById(params.id);
+      if (!target) return sendError(reply, 404, "用户不存在");
+
+      // 管理员不能把自己降级或禁用 —— 否则会出现"最后一个管理员把自己锁在门外"，
+      // 且无法再通过 API 恢复(只能手工改库)。
+      const selfId = request.authUser!.id;
+      if (params.id === selfId) {
+        const demote = parsed.data.role !== undefined && parsed.data.role !== "admin";
+        const disable = parsed.data.status !== undefined && parsed.data.status !== "active";
+        if (demote || disable) {
+          return sendError(reply, 400, "不能降级或禁用当前登录的管理员账号");
+        }
+      }
+
+      // 不能降级/禁用**最后一个** active admin —— 否则整个系统失去管理入口。
+      const willLoseAdmin =
+        target.role === "admin" &&
+        target.status === "active" &&
+        (parsed.data.role !== undefined && parsed.data.role !== "admin" ||
+          parsed.data.status !== undefined && parsed.data.status !== "active");
+      if (willLoseAdmin && app.database.countActiveAdmins() <= 1) {
+        return sendError(reply, 400, "系统必须保留至少一个启用状态的管理员");
+      }
+
       const user = app.database.updateUser(params.id, parsed.data);
       if (!user) return sendError(reply, 404, "用户不存在");
       return sendOk(reply, 200, user);

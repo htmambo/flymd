@@ -19,10 +19,36 @@ pub struct NoteFile {
 }
 
 /// 单个笔记的读取上限，避免误读超大文件把客户端上下文打爆。
-const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
+///
+/// 批量扫描（`search` / `list_tasks` / `get_backlinks`）与单篇读取
+/// （`read_note`）**共用**这一个上限——否则一个几 GB 的 `.md`
+/// 就能把扫描路径变成 OOM 或长时间卡死。
+pub const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 遍历时跳过的文件名。
 const SKIP_FILES: &[&str] = &[".DS_Store"];
+
+/// 批量扫描时被跳过的文件——跳过的原因要**可见**，不能静默丢弃。
+#[derive(Debug, Clone)]
+pub struct SkippedNote {
+    /// 相对库根的路径
+    pub path: String,
+    /// 跳过原因（中文说明）
+    pub reason: String,
+}
+
+/// 扫描（`search` / `list_tasks` / `get_backlinks`）用的受限读取。
+///
+/// 与 [`Library::read_note`] 用同一套体积上限：超限或读失败时返回 `Err`，
+/// 由调用方记录成「跳过」并展示给用户。先 `stat` 再读——
+/// 绝不把超大文件整个读进内存。
+pub fn read_note_for_scan(note: &NoteFile) -> Result<String, String> {
+    let meta = std::fs::metadata(&note.abs).map_err(|e| format!("无法读取 {}: {e}", note.rel))?;
+    if meta.len() > MAX_NOTE_BYTES {
+        return Err(format!("超过 {} MB 体积上限", MAX_NOTE_BYTES / 1024 / 1024));
+    }
+    std::fs::read_to_string(&note.abs).map_err(|e| format!("无法读取 {}: {e}", note.rel))
+}
 
 /// 笔记扩展名。
 const NOTE_EXTS: &[&str] = &["md", "markdown"];
@@ -336,31 +362,52 @@ impl Library {
     /// 库内所有笔记中，出现过 `[[目标]]` 的来源列表。
     ///
     /// 按目标名匹配，忽略大小写与扩展名差异（`笔记` 匹配 `笔记.md`）。
-    pub fn backlinks(&self, target: &str) -> Vec<(String, usize, String)> {
+    ///
+    /// 返回值里同时给出**被跳过的文件**（超限 / 读失败）——
+    /// 跳过的原因必须可见，不能静默丢弃，否则调用方会以为
+    /// 「库里根本没有这条链接」。
+    pub fn backlinks(&self, target: &str) -> BacklinkResult {
         let want = normalize_link_key(target);
-        let mut out = Vec::new();
+        let mut out = BacklinkResult::default();
         for note in self.notes() {
-            if note.size > MAX_NOTE_BYTES {
-                continue;
-            }
-            let content = match std::fs::read_to_string(&note.abs) {
+            let content = match read_note_for_scan(&note) {
                 Ok(c) => c,
-                Err(_) => continue,
-            };
-            for link in crate::parse::extract_wikilinks(&content) {
-                if normalize_link_key(&link.target) == want {
-                    let text = content
-                        .lines()
-                        .nth(link.line.saturating_sub(1))
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    out.push((note.rel.clone(), link.line, text));
+                Err(reason) => {
+                    out.skipped.push(SkippedNote {
+                        path: note.rel.clone(),
+                        reason,
+                    });
+                    continue;
                 }
+            };
+            // 行文本只取一次：先建一份行数组，再按下标取——
+            // 避免「每个链接都从文件头重新迭代一遍行」造成的
+            // O(链接数 × 行数) 二次复杂度。
+            let lines: Vec<&str> = content.lines().collect();
+            for link in crate::parse::extract_wikilinks(&content) {
+                if normalize_link_key(&link.target) != want {
+                    continue;
+                }
+                let text = lines
+                    .get(link.line.saturating_sub(1))
+                    .copied()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                out.links.push((note.rel.clone(), link.line, text));
             }
         }
         out
     }
+}
+
+/// 反链扫描结果：命中的来源 + 被跳过的文件。
+#[derive(Debug, Clone, Default)]
+pub struct BacklinkResult {
+    /// `(来源相对路径, 行号, 该行文本)`
+    pub links: Vec<(String, usize, String)>,
+    /// 因体积超限 / 读取失败而跳过的文件
+    pub skipped: Vec<SkippedNote>,
 }
 
 /// 双链目标归一化：去扩展名、去首尾空白、转小写。
@@ -534,11 +581,79 @@ mod tests {
         let lib = Library::from_path(&root).unwrap();
 
         let bl = lib.backlinks("目标笔记");
-        assert_eq!(bl.len(), 1);
-        assert_eq!(bl[0].0, "source.md");
+        assert_eq!(bl.links.len(), 1);
+        assert_eq!(bl.links[0].0, "source.md");
+        assert!(bl.skipped.is_empty());
 
         // 目标写作带扩展名也应命中
-        assert_eq!(lib.backlinks("目标笔记.md").len(), 1);
+        assert_eq!(lib.backlinks("目标笔记.md").links.len(), 1);
+    }
+
+    /// 反链结果与「改前」一致：同一 fixture 下逐条比对
+    /// (来源路径, 行号, 行文本)。
+    ///
+    /// 改前的实现是 `content.lines().nth(link.line - 1)`——对每个链接
+    /// 都从文件头重新迭代一遍行。改成「先建行数组再按下标取」后，
+    /// 结果必须逐字节相同。
+    #[test]
+    fn 反链结果与逐行取行完全一致() {
+        let root = tmpdir("backlink-fixture");
+        // 多链接、同一行多个链接、代码块内的假链接、空行、缩进行
+        let source = concat!(
+            "# 标题\n",
+            "\n",
+            "第一处 [[目标A]]\n",
+            "第二处 [[目标A]] 与同行 [[目标A]]\n",
+            "```\n",
+            "代码块里的 [[目标A]] 不算数\n",
+            "```\n",
+            "  缩进行 [[目标A]]\n",
+            "带小节 [[目标A#小节]]\n",
+            "带别名 [[目标A|显示名]]\n",
+        );
+        std::fs::write(root.join("source.md"), source).unwrap();
+        std::fs::write(root.join("other.md"), "无关内容\n").unwrap();
+        let lib = Library::from_path(&root).unwrap();
+
+        // 参考实现：改前的算法（逐链接从头迭代行）
+        let content = std::fs::read_to_string(root.join("source.md")).unwrap();
+        let want_key = normalize_link_key("目标A");
+        let mut expected: Vec<(String, usize, String)> = Vec::new();
+        for link in crate::parse::extract_wikilinks(&content) {
+            if normalize_link_key(&link.target) == want_key {
+                let text = content
+                    .lines()
+                    .nth(link.line.saturating_sub(1))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                expected.push(("source.md".to_string(), link.line, text));
+            }
+        }
+        assert!(expected.len() >= 5, "fixture 应产出多条反链: {expected:?}");
+
+        let got = lib.backlinks("目标A");
+        assert_eq!(got.links, expected, "反链结果必须与改前逐字节一致");
+    }
+
+    #[test]
+    fn 反链_超大文件被跳过且跳过可见() {
+        let root = tmpdir("backlink-big");
+        std::fs::write(root.join("source.md"), "见 [[目标笔记]]\n").unwrap();
+        let big = vec![b'x'; (MAX_NOTE_BYTES + 1) as usize];
+        std::fs::write(root.join("big.md"), &big).unwrap();
+        let lib = Library::from_path(&root).unwrap();
+
+        let bl = lib.backlinks("目标笔记");
+        // 超大文件里的内容没被读进来，但它确实被跳过了——必须可见
+        assert_eq!(bl.links.len(), 1, "正常文件里的链接仍应命中");
+        assert_eq!(bl.skipped.len(), 1, "超大文件应被记录为跳过");
+        assert_eq!(bl.skipped[0].path, "big.md");
+        assert!(
+            bl.skipped[0].reason.contains("体积上限"),
+            "跳过原因应说明体积上限，实际: {}",
+            bl.skipped[0].reason
+        );
     }
 
     #[test]

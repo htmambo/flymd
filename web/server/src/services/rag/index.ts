@@ -14,6 +14,10 @@
 export * from "./pure.js";
 export {
   validateBaseUrl,
+  validateBaseUrlWithDns,
+  resolveAndCheckHost,
+  checkIpAddress,
+  makePinnedLookup,
   isPrivateOrLoopbackIPv4,
   isPrivateOrLoopbackIPv6,
   isHardBlockedIPv4,
@@ -21,11 +25,14 @@ export {
   DEFAULT_ALLOWLIST,
   type ValidateOptions,
   type ValidateResult,
+  type ResolvedValidateResult,
 } from "./ssrf.js";
 export {
   RagService,
   FileIndexReader,
   OpenAIEmbedder,
+  Semaphore,
+  ConcurrencyLimitError,
   formatContext,
   buildAskPrompt,
   DEFAULT_SYSTEM_PROMPT,

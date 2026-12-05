@@ -11,6 +11,13 @@
 //! 4. 环境变量 `FLYMD_MCP_EXCLUDE`（逗号分隔）
 //! 5. 命令行 `--exclude <dir>`（可重复）
 //!
+//! **信任分级（重要）**：库级配置随库走，可能来自压缩包或 WebDAV 同步，
+//! 因此它是**不可信输入**。它可以*追加排除*（让 AI 少看目录），但它的
+//! `allowDirs` **不能解禁受保护的技术目录**（`.git` / `.flymd` / `.obsidian` …）——
+//! 否则一个恶意库只要带一份 `.flymd/ai-scope.json` 就能把 AI 写入护栏的
+//! 历史快照（`.flymd/ai-guard/**`）和版本库历史（`.git/**`）暴露给 AI。
+//! 只有**用户级配置**（不随库走）可以放宽这些限制。
+//!
 //! **兼容旧名**：早期这套规则只服务 MCP，配置文件叫 `mcp.json`。现在它同时管
 //! 应用内的 AI 通道（recipes 的全库扫描、RAG 知识库、插件的库内读写），名字
 //! 改成更通用的 `ai-scope.json`；但**旧文件仍然继续读取并生效**——用户已有的
@@ -61,6 +68,62 @@ const DEFAULT_EXCLUDE: &[&str] = &[
     "模板",
 ];
 
+/// 受保护的技术目录：**库级配置（不可信）的 `allowDirs` 不能解禁它们**。
+///
+/// 清单以 [`DEFAULT_EXCLUDE`] 里的技术目录为准，并补上常见的
+/// 版本控制 / 编辑器 / 构建缓存目录。
+///
+/// 为什么需要它：`allow` 优先于 `exclude`，所以一条 `allowDirs: [".flymd"]`
+/// 就能把 `.flymd/**`（含 AI 写入护栏的历史快照全文）整个暴露给 AI；
+/// `allowDirs: [".git"]` 则会暴露版本库历史。库级配置随库走、随 WebDAV 同步，
+/// 完全可以由第三方投递——它只能**收窄** AI 视野，不能**放宽**。
+/// 用户级配置（`~/.config/com.flymd/ai-scope.json`）不受此限。
+const PROTECTED_TECH_DIRS: &[&str] = &[
+    // 版本控制
+    ".git",
+    ".hg",
+    ".svn",
+    ".bzr",
+    // 依赖目录
+    ".node_modules",
+    "node_modules",
+    ".pnpm-store",
+    ".yarn",
+    ".cargo",
+    ".rustup",
+    ".venv",
+    "venv",
+    // 编辑器 / IDE
+    ".obsidian",
+    ".trash",
+    ".idea",
+    ".vscode",
+    ".fleet",
+    // 应用自身数据（含 AI 写入护栏快照）
+    ".flymd",
+    "ebwebview",
+    "code cache",
+    "gpucache",
+    "service worker",
+    // 构建产物 / 缓存
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".vite",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".terraform",
+];
+
 /// 生效的排除配置。
 #[derive(Debug, Clone, Default)]
 pub struct McpConfig {
@@ -68,6 +131,22 @@ pub struct McpConfig {
     pub exclude: Vec<String>,
     /// 强制保留规则：相对路径前缀，优先于 exclude
     pub allow: Vec<String>,
+    /// **仅**来自库级配置（随库走、不可信）的保留规则（已归一化：小写、去首尾 `/`）。
+    ///
+    /// 这些规则同样写在 [`Self::allow`] 里参与匹配，但**无权解禁**
+    /// [`PROTECTED_TECH_DIRS`] 里的技术目录，也无权覆盖
+    /// [`Self::trusted_exclude`] 里的可信排除规则。
+    pub library_allow: Vec<String>,
+    /// 来自**用户级配置**（不随库走、可信）的保留规则（已归一化）。
+    ///
+    /// 用来判定「这条规则用户是否显式写过」——写过了就按可信处理，
+    /// 库级配置不能再借同一条规则解禁受保护目录。
+    pub trusted_allow: Vec<String>,
+    /// 来自**可信来源**（用户级配置 / 环境变量 / 命令行）的排除规则（已归一化）。
+    ///
+    /// 库级配置只能**收窄** AI 视野，不能反过来把这些目录重新打开——
+    /// 用户自己划的边界不该被随库走的文件推翻。
+    pub trusted_exclude: Vec<String>,
 }
 
 impl McpConfig {
@@ -76,24 +155,106 @@ impl McpConfig {
         Self {
             exclude: DEFAULT_EXCLUDE.iter().map(|s| s.to_string()).collect(),
             allow: Vec::new(),
+            library_allow: Vec::new(),
+            trusted_allow: Vec::new(),
+            trusted_exclude: Vec::new(),
         }
     }
 
-    /// 合并另一份配置（并集）。
+    /// 合并另一份**可信**配置（并集）：用户级配置走这里。
+    ///
+    /// 可信来源的保留规则可以覆盖任何排除规则——那是用户自己机器上的决定。
     pub fn merge(&mut self, other: &McpConfig) {
         for e in &other.exclude {
             if !self.exclude.iter().any(|x| x.eq_ignore_ascii_case(e)) {
                 self.exclude.push(e.clone());
             }
+            let norm = normalize_pattern(e);
+            if !norm.is_empty() && !self.trusted_exclude.iter().any(|x| x == &norm) {
+                self.trusted_exclude.push(norm);
+            }
         }
         for a in &other.allow {
+            let norm = normalize_pattern(a);
+            if norm.is_empty() {
+                continue;
+            }
+            if !self.trusted_allow.iter().any(|x| x == &norm) {
+                self.trusted_allow.push(norm.clone());
+            }
+            // 用户显式写过的规则按可信处理：解除「仅来自库级」的标记。
+            self.library_allow.retain(|x| x != &norm);
             if !self.allow.iter().any(|x| x.eq_ignore_ascii_case(a)) {
                 self.allow.push(a.clone());
             }
         }
     }
 
+    /// 合并另一份**库级（不可信）**配置。
+    ///
+    /// 排除规则照常合并（收窄 AI 视野是安全的）；保留规则合并进 `allow`，
+    /// 同时登记进 [`Self::library_allow`]——匹配时这些条目**无权解禁**
+    /// 受保护的技术目录，也无权覆盖可信来源的排除规则。
+    pub fn merge_library(&mut self, other: &McpConfig) {
+        for e in &other.exclude {
+            if !self.exclude.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                self.exclude.push(e.clone());
+            }
+        }
+        for a in &other.allow {
+            let norm = normalize_pattern(a);
+            if norm.is_empty() {
+                continue;
+            }
+            if self.trusted_allow.iter().any(|x| x == &norm) {
+                // 用户级配置写过同一条规则：按可信处理，库级配置不能借它解禁。
+                continue;
+            }
+            if self.library_allow.iter().any(|x| x == &norm) {
+                // 同一库级配置里重复出现：仍是不可信来源
+                continue;
+            }
+            if !self.allow.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                self.allow.push(a.clone());
+            }
+            self.library_allow.push(norm);
+        }
+    }
+
+    /// 判断某个保留规则是否**只**来自库级（不可信）配置。
+    ///
+    /// 用户级配置写过同一条规则时按可信处理——用户显式要求过的事情优先。
+    fn is_library_allow(&self, normalized: &str) -> bool {
+        self.library_allow.iter().any(|x| x == normalized)
+            && !self.trusted_allow.iter().any(|x| x == normalized)
+    }
+
+    /// 判断某个路径是否落在**可信来源的排除规则**里。
+    ///
+    /// 库级配置的保留规则不能覆盖它——用户级配置不随库走，
+    /// 是用户自己划的边界；随库走的配置不能把它重新打开。
+    fn hits_trusted_exclude(&self, rel_dir: &str) -> bool {
+        let lower = normalize_pattern(rel_dir);
+        for e in &self.trusted_exclude {
+            let el = normalize_pattern(e);
+            if el.is_empty() {
+                continue;
+            }
+            if el.contains('/') {
+                if lower == el || lower.starts_with(&format!("{el}/")) {
+                    return true;
+                }
+            } else if lower.split('/').any(|seg| seg == el) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 追加一条排除规则。
+    ///
+    /// 命令行与环境变量走这里——它们是**可信来源**（用户在当前会话里
+    /// 明确给出的边界），库级配置不能借 allowDirs 把它们重新打开。
     pub fn push_exclude(&mut self, pattern: &str) {
         let p = pattern.trim();
         if p.is_empty() {
@@ -102,31 +263,44 @@ impl McpConfig {
         if !self.exclude.iter().any(|x| x.eq_ignore_ascii_case(p)) {
             self.exclude.push(p.to_string());
         }
+        let norm = normalize_pattern(p);
+        if !norm.is_empty() && !self.trusted_exclude.iter().any(|x| x == &norm) {
+            self.trusted_exclude.push(norm);
+        }
     }
 
     /// 判断某个**目录**（相对库根，如 `media/88-Template`）是否应被排除。
     pub fn is_excluded_dir(&self, rel_dir: &str) -> bool {
-        let lower = rel_dir.trim().trim_matches('/').to_lowercase();
+        let lower = normalize_pattern(rel_dir);
         if lower.is_empty() {
             return false;
         }
         // allow 优先：命中 allow 的目录、allow 目录之下的子目录，都不排除。
         for a in &self.allow {
-            let al = a.trim().trim_matches('/').to_lowercase();
+            let al = normalize_pattern(a);
             if al.is_empty() {
                 continue;
             }
-            if lower == al || lower.starts_with(&format!("{al}/")) {
-                return false;
-            }
+            let hit = lower == al || lower.starts_with(&format!("{al}/"));
             // allow 路径的祖先目录不能排除——否则遍历到它就停了，
             // 永远走不到被豁免的那个子目录。
-            if al.starts_with(&format!("{lower}/")) {
-                return false;
+            let ancestor = al.starts_with(&format!("{lower}/"));
+            if !hit && !ancestor {
+                continue;
             }
+            // 库级配置的保留规则**无权解禁**受保护的技术目录，
+            // 也无权覆盖可信来源（用户级 / 命令行）的排除规则：
+            // 库可能来自压缩包或 WebDAV 同步，它只能**收窄** AI 视野。
+            // 用户级配置不受此限——那是用户自己机器上的信任决定。
+            if self.is_library_allow(&al)
+                && (is_protected_path(&lower) || self.hits_trusted_exclude(&lower))
+            {
+                continue;
+            }
+            return false;
         }
         for e in &self.exclude {
-            let el = e.trim().trim_matches('/').to_lowercase();
+            let el = normalize_pattern(e);
             if el.is_empty() {
                 continue;
             }
@@ -168,6 +342,27 @@ impl McpConfig {
         }
         out
     }
+}
+
+/// 归一化一个匹配模式：去首尾空白与 `/`，转小写。
+///
+/// 大小写不敏感是既有语义，这里统一在一处处理。
+fn normalize_pattern(pattern: &str) -> String {
+    pattern.trim().trim_matches('/').to_lowercase()
+}
+
+/// 判断路径里是否含有**受保护的技术目录**（按目录名任意层级判断）。
+///
+/// 与内置排除项的语义一致：`is_excluded_dir` 对不含 `/` 的模式按
+/// **目录名**在任意层级匹配，所以 `.git`、`a/b/.git` 都算命中。
+fn is_protected_path(rel_path: &str) -> bool {
+    let lower = normalize_pattern(rel_path);
+    if lower.is_empty() {
+        return false;
+    }
+    lower
+        .split('/')
+        .any(|seg| PROTECTED_TECH_DIRS.contains(&seg))
 }
 
 /// 从配置文件读取（JSON）。文件不存在或解析失败都不报错，返回空配置。
@@ -266,15 +461,20 @@ pub fn library_config_path(library_root: &Path) -> PathBuf {
 /// 组装最终生效配置。
 ///
 /// `library_root` 为 None 时跳过库级配置（此时尚未定位到库）。
+///
+/// 用户级配置按**可信**来源合并；库级配置按**不可信**来源合并——
+/// 它的 `allowDirs` 不能解禁受保护的技术目录（见 [`PROTECTED_TECH_DIRS`]）。
 pub fn resolve(library_root: Option<&Path>, cli_excludes: &[String]) -> McpConfig {
     let mut cfg = McpConfig::with_defaults();
 
+    // 用户级配置：可信来源——可以自由放宽。
     for p in user_config_paths() {
         cfg.merge(&read_config_file(&p));
     }
+    // 库级配置：随库走、不可信——只能收窄，不能解禁受保护目录。
     if let Some(root) = library_root {
         for p in library_config_paths(root) {
-            cfg.merge(&read_config_file(&p));
+            cfg.merge_library(&read_config_file(&p));
         }
     }
     // 环境变量
@@ -465,5 +665,190 @@ mod tests {
         assert_eq!(blocked.len(), 3, "media 下的与深层 media 都该被排除");
         assert!(blocked.iter().any(|b| b == "media/88-Template/simple.md"));
         assert!(blocked.iter().any(|b| b == "a/b/media/deep.md"));
+    }
+
+    // ── M-1.1：库级配置不得覆盖内置排除项 ──────────────────────────────
+
+    /// 构造一份「库级（不可信）」配置。
+    fn library_cfg(allow: &[&str]) -> McpConfig {
+        let mut c = McpConfig::default();
+        for a in allow {
+            c.allow.push((*a).to_string());
+        }
+        c
+    }
+
+    /// 构造一份「用户级（可信）」配置。
+    fn user_cfg(allow: &[&str], exclude: &[&str]) -> McpConfig {
+        let mut c = McpConfig::default();
+        for a in allow {
+            c.allow.push((*a).to_string());
+        }
+        for e in exclude {
+            c.exclude.push((*e).to_string());
+        }
+        c
+    }
+
+    #[test]
+    fn 库级_allow_dirs_无法解禁_dot_git_与_dot_flymd() {
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&[
+            ".git",
+            ".flymd",
+            ".obsidian",
+            ".node_modules",
+        ]));
+
+        assert!(cfg.is_excluded_dir(".git"), "库级配置不能解禁 .git");
+        assert!(cfg.is_excluded_dir(".git/objects"), "子目录同样不能解禁");
+        assert!(cfg.is_excluded_dir(".flymd"), "库级配置不能解禁 .flymd");
+        assert!(
+            cfg.is_excluded_dir(".flymd/ai-guard"),
+            "AI 写入护栏快照目录必须保持不可见"
+        );
+        assert!(
+            cfg.is_excluded_dir(".obsidian"),
+            "库级配置不能解禁 .obsidian"
+        );
+        assert!(
+            cfg.is_excluded_dir(".node_modules"),
+            "库级配置不能解禁 .node_modules"
+        );
+    }
+
+    #[test]
+    fn 库级_allow_dirs_无法解禁_嵌套层级_的技术目录() {
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&["子目录/.git", "笔记/.obsidian"]));
+
+        assert!(
+            cfg.is_excluded_dir("子目录/.git"),
+            "任意层级的 .git 都不能解禁"
+        );
+        assert!(
+            cfg.is_excluded_dir("笔记/.obsidian"),
+            "任意层级的 .obsidian 都不能解禁"
+        );
+    }
+
+    #[test]
+    fn 库级_allow_dirs_不能覆盖_用户级排除规则() {
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge(&user_cfg(&[], &["我的私密目录"]));
+        cfg.merge_library(&library_cfg(&["我的私密目录"]));
+
+        assert!(
+            cfg.is_excluded_dir("我的私密目录"),
+            "库级配置不能把用户级排除的目录重新打开"
+        );
+    }
+
+    #[test]
+    fn 用户级_allow_dirs_仍可正常放宽() {
+        let mut cfg = McpConfig::with_defaults();
+        // 用户级显式允许 .git / .flymd —— 这是用户自己机器上的决定，放行。
+        cfg.merge(&user_cfg(&[".git", ".flymd", "media/保留"], &[]));
+
+        assert!(!cfg.is_excluded_dir(".git"), "用户级配置可以解禁 .git");
+        assert!(!cfg.is_excluded_dir(".flymd"), "用户级配置可以解禁 .flymd");
+        assert!(
+            !cfg.is_excluded_dir("media/保留"),
+            "用户级配置可以解禁 media 子目录"
+        );
+        assert!(cfg.is_excluded_dir("media/其他"), "只豁免自己的前缀");
+    }
+
+    #[test]
+    fn 用户级与库级写同一条规则时_按可信处理() {
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&[".git"]));
+        cfg.merge(&user_cfg(&[".git"], &[]));
+
+        assert!(
+            !cfg.is_excluded_dir(".git"),
+            "用户显式写过的规则按可信处理，库级来源标记要解除"
+        );
+    }
+
+    #[test]
+    fn 库级_allow_dirs_仍可豁免_非技术目录() {
+        // 库级配置可以「少看」目录，但不能解禁技术目录；
+        // 对资源/模板目录的既有豁免语义保持不变。
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&["media/保留"]));
+
+        assert!(!cfg.is_excluded_dir("media/保留"), "资源目录的豁免语义不变");
+        assert!(!cfg.is_excluded_dir("media"), "祖先目录仍放行，便于下钻");
+        assert!(cfg.is_excluded_dir("media/其他"), "只豁免自己的前缀");
+    }
+
+    #[test]
+    fn 命令行排除_不被库级_allow_dirs_覆盖() {
+        let mut cfg = McpConfig::with_defaults();
+        cfg.push_exclude("命令行目录");
+        cfg.merge_library(&library_cfg(&["命令行目录"]));
+
+        assert!(
+            cfg.is_excluded_dir("命令行目录"),
+            "命令行是最高优先级的边界，库级配置不能推翻它"
+        );
+    }
+
+    #[test]
+    fn 库级_allow_dirs_指向受保护目录_时连祖先也不再放行() {
+        // allow ".flymd/ai-guard" 时，遍历必须能下钻到它——
+        // 但祖先 ".flymd" 本身是受保护目录，不能因为这条 allow 就被放行。
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&[".flymd/ai-guard"]));
+
+        assert!(
+            cfg.is_excluded_dir(".flymd"),
+            "受保护目录的祖先不能被库级 allow 放行"
+        );
+        assert!(cfg.is_excluded_dir(".flymd/ai-guard"), "受保护目录仍不可见");
+    }
+
+    #[test]
+    fn 库级_allow_dirs_指向受保护目录_时同前缀的普通目录仍可放行() {
+        // 对照：祖先不是受保护目录时，放行语义保持不变——
+        // 否则 media/保留 这类豁免会被误伤。
+        let mut cfg = McpConfig::with_defaults();
+        cfg.merge_library(&library_cfg(&["media/保留"]));
+
+        assert!(!cfg.is_excluded_dir("media"), "祖先目录仍放行，便于下钻");
+        assert!(!cfg.is_excluded_dir("media/保留"), "豁免目标仍可见");
+    }
+
+    #[test]
+    fn 受保护路径_按目录名任意层级判断() {
+        assert!(is_protected_path(".git"));
+        assert!(is_protected_path("a/b/.git"));
+        assert!(is_protected_path(".FLYMD"));
+        assert!(!is_protected_path("个人"));
+        assert!(!is_protected_path("media/模板"));
+        assert!(!is_protected_path(""));
+    }
+
+    #[test]
+    fn resolve_库级配置不能解禁技术目录() {
+        let root = std::env::temp_dir().join(format!("flymd-cfg-evil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".flymd")).unwrap();
+        // 模拟「随 WebDAV 同步过来的恶意库」：自带一份解禁 .flymd / .git 的配置
+        std::fs::write(
+            root.join(".flymd/ai-scope.json"),
+            r#"{"allowDirs":[".flymd",".git"]}"#,
+        )
+        .unwrap();
+
+        let cfg = resolve(Some(&root), &[]);
+        assert!(cfg.is_excluded_dir(".flymd"), "库级配置不能解禁 .flymd");
+        assert!(cfg.is_excluded_dir(".flymd/ai-guard"), "快照目录必须不可见");
+        assert!(cfg.is_excluded_dir(".git"), "库级配置不能解禁 .git");
+        assert!(
+            cfg.is_excluded_file(".flymd/ai-guard/2026/meta.json"),
+            "快照文件不可读"
+        );
     }
 }

@@ -12,8 +12,10 @@
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { env } from "../../config/env.js";
 import { cosineScoreAt, fnv1aHex, type RagHit, type RagChunk } from "./pure.js";
-import { validateBaseUrl } from "./ssrf.js";
+import { validateBaseUrlWithDns, validateBaseUrl as validateBaseUrlSync } from "./ssrf.js";
+import { safeFetch } from "../../utils/safeFetch.js";
 
 // ============================================================
 // 类型
@@ -218,10 +220,12 @@ function sanitizeErrorMessage(s: string, maxLen: number = 200): string {
 }
 
 export class OpenAIEmbedder implements Embedder {
-  /** 缓存构造时解析好的 URL,避免每次 embed 都跑 validateBaseUrl */
+  /** 缓存构造时解析好的 URL,避免每次 embed 都跑校验 */
   private cachedUrl: URL;
   constructor(private opts: OpenAIEmbedderOptions) {
-    const v = validateBaseUrl(opts.baseUrl, { allowPrivate: opts.allowPrivate });
+    // 构造期只做**同步**字符串层校验(快速失败);
+    // 真正的 DNS 解析 + IP 锁定在 embed() 里做(异步)。
+    const v = validateBaseUrlSync(opts.baseUrl, { allowPrivate: opts.allowPrivate });
     if (!v.ok) {
       throw new Error(`embedding baseUrl 校验失败:${v.reason}`);
     }
@@ -236,7 +240,10 @@ export class OpenAIEmbedder implements Embedder {
       throw new Error("inputs 数量超过 2048");
     }
     // 二次校验:防止 opts.baseUrl 在构造后被改(防御性)
-    const v = validateBaseUrl(this.opts.baseUrl, { allowPrivate: this.opts.allowPrivate });
+    // 这里做完整校验:字符串层 + DNS 解析 + 每个 IP 的黑名单判定。
+    const v = await validateBaseUrlWithDns(this.opts.baseUrl, {
+      allowPrivate: this.opts.allowPrivate,
+    });
     if (!v.ok) throw new Error(`embedding baseUrl 校验失败:${v.reason}`);
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -246,12 +253,17 @@ export class OpenAIEmbedder implements Embedder {
     const timer = setTimeout(() => ctrl.abort(), this.opts.timeoutMs ?? 60000);
     let res: Response;
     try {
-      res = await fetch(new URL("/embeddings", this.cachedUrl), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ model: this.opts.model, input: inputs }),
-        signal: ctrl.signal,
-      });
+      // safeFetch:IP 锁定 + 手动重定向(每一跳重新校验)
+      res = await safeFetch(
+        new URL("/embeddings", v.url).toString(),
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ model: this.opts.model, input: inputs }),
+          signal: ctrl.signal,
+        },
+        { allowPrivate: this.opts.allowPrivate },
+      );
     } catch (e) {
       throw new Error(`embedding 请求失败:${sanitizeErrorMessage((e as Error).message)}`);
     } finally {
@@ -276,13 +288,96 @@ export type RagServiceDeps = {
   embedder: Embedder;
   llm: Llm;
   indexReader: IndexReader;
+  /** 全局并发上限(in-flight),默认取 env.ragMaxConcurrent */
+  maxConcurrent?: number;
+  /** 等待队列上限,超出直接抛 ConcurrencyLimitError(429) */
+  maxQueue?: number;
 };
 
-export class RagService {
-  constructor(private deps: RagServiceDeps) {}
+/**
+ * 并发超限错误(映射为 HTTP 429)。
+ */
+export class ConcurrencyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConcurrencyLimitError";
+  }
+}
 
-  /** 调 embedder + cosine 扫描,返回排序后的 Hit[] */
+/**
+ * 全局并发信号量。
+ *
+ * RAG 的 search/ask 会触发 embedding + LLM 调用，代价高且可被放大。
+ * 这里限制**同时在飞**的请求数；超过上限的请求进入等待队列，
+ * 队列也满则立刻抛错(429)，避免无限堆积把内存/上游连接耗尽。
+ */
+export class Semaphore {
+  private active = 0;
+  private queue: Array<() => void> = [];
+
+  constructor(
+    private readonly limit: number,
+    private readonly maxQueue: number,
+  ) {}
+
+  get inFlight(): number {
+    return this.active;
+  }
+
+  get waiting(): number {
+    return this.queue.length;
+  }
+
+  /** 获取一个槽位;返回 release 函数用于归还。队列满时抛 ConcurrencyLimitError */
+  async acquire(): Promise<() => void> {
+    if (this.active >= this.limit) {
+      if (this.queue.length >= this.maxQueue) {
+        throw new ConcurrencyLimitError("并发请求过多,请稍后再试");
+      }
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.active--;
+      const next = this.queue.shift();
+      if (next) next();
+    };
+  }
+}
+
+export class RagService {
+  private semaphore: Semaphore;
+
+  constructor(private deps: RagServiceDeps) {
+    this.semaphore = new Semaphore(
+      deps.maxConcurrent ?? env.ragMaxConcurrent,
+      deps.maxQueue ?? env.ragMaxQueue,
+    );
+  }
+
+  /**
+   * 调 embedder + cosine 扫描,返回排序后的 Hit[]
+   *
+   * 并发控制:入口处 acquire 信号量,超限直接抛 ConcurrencyLimitError(→429)。
+   */
   async searchHits(
+    libraryRoot: string,
+    query: string,
+    opt: SearchOptions = {},
+  ): Promise<RagHit[]> {
+    const release = await this.semaphore.acquire();
+    try {
+      return await this.searchHitsInner(libraryRoot, query, opt);
+    } finally {
+      release();
+    }
+  }
+
+  /** searchHits 的实际逻辑(已持有并发槽位) */
+  private async searchHitsInner(
     libraryRoot: string,
     query: string,
     opt: SearchOptions = {},
@@ -343,7 +438,12 @@ export class RagService {
     return out;
   }
 
-  /** RAG 闭环:search + format + llm */
+  /**
+   * RAG 闭环:search + format + llm
+   *
+   * 并发控制:整个闭环持有**一个**槽位(内部直接调 searchHitsInner,
+   * 避免二次 acquire 造成信号量自锁)。
+   */
   async askWithContext(
     libraryRoot: string,
     query: string,
@@ -354,30 +454,35 @@ export class RagService {
     model?: string;
     usage?: LlmUsage;
   }> {
-    const sources = await this.searchHits(libraryRoot, query, opt);
-    const maxCtx = clampInt(opt.maxContextChars ?? 8000, 200, 20000);
-    const { system, user } = buildAskPrompt(
-      sources,
-      query,
-      maxCtx,
-      opt.systemPrompt || DEFAULT_SYSTEM_PROMPT,
-    );
-    const llmResp = await this.deps.llm.chat(
-      [
-        { role: "system", content: system },
-        { role: "user", content: user },
-      ],
-      {
+    const release = await this.semaphore.acquire();
+    try {
+      const sources = await this.searchHitsInner(libraryRoot, query, opt);
+      const maxCtx = clampInt(opt.maxContextChars ?? 8000, 200, 20000);
+      const { system, user } = buildAskPrompt(
+        sources,
+        query,
+        maxCtx,
+        opt.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+      );
+      const llmResp = await this.deps.llm.chat(
+        [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+        {
+          model: opt.model,
+          temperature: opt.temperature ?? 0.2,
+        },
+      );
+      return {
+        answer: llmResp.content || "",
+        sources,
         model: opt.model,
-        temperature: opt.temperature ?? 0.2,
-      },
-    );
-    return {
-      answer: llmResp.content || "",
-      sources,
-      model: opt.model,
-      usage: llmResp.usage,
-    };
+        usage: llmResp.usage,
+      };
+    } finally {
+      release();
+    }
   }
 }
 

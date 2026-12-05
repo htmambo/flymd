@@ -25,6 +25,67 @@ export interface PreviewRendererDeps {
 }
 
 /**
+ * 文档是否含围栏代码块（perf F-1.6）。
+ *
+ * highlight.js/lib/common 一次性打包约 40 种语言，体积不小。
+ * 之前 markdown-it 实例构建时无条件 await ensureHljsCore()，
+ * 导致"打开一个纯文本 Markdown"也要加载整套高亮词法。
+ * 这里用一次轻量的行首扫描判断文档是否真的需要高亮：
+ * 只有含 ``` / ~~~ 围栏时才值得付出加载成本。
+ *
+ * 判定必须与 markdown-it 的围栏规则一致（行首 0~3 个空格 + 至少 3 个反引号/波浪号），
+ * 否则会出现"文档有代码块但没加载高亮"的漏判。
+ */
+export function documentHasFencedCode(source: string): boolean {
+  const text = String(source || '')
+  if (!text) return false
+  // 快速排除：没有反引号也没有波浪号就不可能有围栏
+  if (!text.includes('`') && !text.includes('~')) return false
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    // 行首允许 0~3 个空格
+    let j = 0
+    while (j < line.length && j < 4 && line.charCodeAt(j) === 32) j++
+    if (j > 3) continue
+    const ch = line.charCodeAt(j)
+    // ``` 或 ~~~（至少 3 个）
+    if (ch === 96 || ch === 126) {
+      let n = 0
+      while (j + n < line.length && line.charCodeAt(j + n) === ch) n++
+      if (n >= 3) return true
+    }
+  }
+  return false
+}
+
+/**
+ * 仅当文档确实含围栏代码块时才加载 hljs 核心（perf F-1.6）。
+ *
+ * markdown-it 的 highlight 回调是同步的（md.render 期间调用），
+ * 因此高亮库必须在渲染之前就绪 —— 不能在回调里 await。
+ * 调用方应在拿到 raw 源码后、调用 md.render 之前 await 本函数。
+ */
+export async function ensureHljsForSource(deps: PreviewRendererDeps, source: string): Promise<void> {
+  if (!documentHasFencedCode(source)) return
+  try { await deps.ensureHljsCore() } catch {}
+}
+
+/**
+ * 懒加载并缓存 markdownItCallout 模块（perf F-1.6）。
+ *
+ * 该模块同时提供 normalizeCalloutMarkdown（纯字符串预处理）与 applyCallout（markdown-it 插件），
+ * 两条路径都需要它。缓存模块引用可以避免每次预览渲染都重新走一遍动态 import 的 promise 链。
+ */
+let _calloutModule: any = null
+async function loadCalloutModule(): Promise<any> {
+  if (_calloutModule) return _calloutModule
+  const mod: any = await import('../plugins/markdownItCallout')
+  _calloutModule = mod
+  return mod
+}
+
+/**
  * 构建 markdown-it 实例。逻辑逐字抽自 main.ts ensureRenderer：
  * - html/linkify/breaks 配置（breaks=true 与所见模式"回车即提行"一致）
  * - mermaid/flow/seq 围栏 → mermaid 占位；math/katex/latex 围栏 → md-math-block 占位
@@ -34,7 +95,10 @@ export interface PreviewRendererDeps {
  * 失败时 tasklist 同样不会注册。
  */
 export async function createPreviewMarkdownIt(deps: PreviewRendererDeps): Promise<MarkdownIt> {
-  await deps.ensureHljsCore()
+  // perf F-1.6：不再无条件 await ensureHljsCore()。
+  // highlight.js/lib/common 约 40 种语言，无代码块的文档不需要它。
+  // 改为由调用方在拿到源码后调用 ensureHljsForSource(deps, raw) 按需加载；
+  // highlight 回调是同步的，调用方必须在 md.render 之前完成加载。
   const { default: MarkdownItCtor } = await import('markdown-it')
   const md = new MarkdownItCtor({
     html: true,
@@ -92,8 +156,8 @@ export async function createPreviewMarkdownIt(deps: PreviewRendererDeps): Promis
 
     // 启用 Obsidian Callout 支持（>[!type] 语法）
     try {
-      const calloutMod = await import('../plugins/markdownItCallout')
-      const applyCallout = (calloutMod as any).default as ((m: any) => void) | undefined
+      const calloutMod = await loadCalloutModule()
+      const applyCallout = calloutMod.default as ((m: any) => void) | undefined
       if (typeof applyCallout === 'function') applyCallout(md)
     } catch (e) {
       console.warn('markdown-it-callout 加载失败：', e)
@@ -102,11 +166,17 @@ export async function createPreviewMarkdownIt(deps: PreviewRendererDeps): Promis
 }
 
 export async function preprocessMarkdownCore(raw: string): Promise<string> {
-  raw = protectExcelDollarRefs(raw)
+  // perf F-1.6：protectExcelDollarRefs 内部对全文逐字符扫描（5 万行文档实测 ~50ms），
+  // 而它只可能改写 '$' 字符 → 文档里没有 '$' 时必然是恒等变换，直接跳过。
+  if (raw.includes('$')) raw = protectExcelDollarRefs(raw)
   try {
-    const { normalizeCalloutMarkdown } = await import('../plugins/markdownItCallout')
-    if (typeof normalizeCalloutMarkdown === 'function') {
-      raw = normalizeCalloutMarkdown(raw)
+    // perf F-1.6：缓存模块引用。
+    // 原来每次调用都 await import('../plugins/markdownItCallout')，
+    // 而 preprocessMarkdownCore 在每次预览渲染（每次击键）都会被调用。
+    // 动态 import 的模块解析本身有缓存，但每次仍要走一遍 promise + 模块记录查找。
+    const mod = await loadCalloutModule()
+    if (typeof mod.normalizeCalloutMarkdown === 'function') {
+      raw = mod.normalizeCalloutMarkdown(raw)
     }
   } catch {}
   return guardStrongBoundaryForCommonMark(raw)

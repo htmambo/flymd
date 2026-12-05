@@ -5,6 +5,9 @@ import {
   writeFile,
   readTextFile,
   writeTextFile,
+  remove,
+  rename,
+  exists,
   BaseDirectory,
 } from '@tauri-apps/plugin-fs'
 import type { Store } from '@tauri-apps/plugin-store'
@@ -101,6 +104,128 @@ export async function ensurePluginsDir(): Promise<void> {
   }
 }
 
+// ===== 安装的"先装后切"机制（P-1.3） =====
+//
+// 为什么需要：旧实现是"先删旧目录 → 再安装"。更新途中网络中断或摘要校验失败时，
+// 目录已经被删掉，而 Store 仍指向那个不存在的 dir —— 下次启动激活静默失败，
+// 插件进入"装了但永远不工作"的坏状态，而且没有可回滚的旧版本。
+//
+// 现在的流程：装到暂存目录 → 摘要校验通过 → 切换到正式目录 → 写 Store。
+// 任何一步失败，旧版本原地保留，Store 记录也不变。
+//
+// POSIX 下单个 rename 无法原子替换非空目录（Windows 更复杂），因此切换用
+// "旧目录改名 → 新目录改名 → 删旧目录"三步；第二步失败时回滚第一步的改名。
+
+// 暂存/备份目录名带前导点：sanitizePluginId 要求 id 以字母或数字开头，
+// 因此 ".staging-<id>" 不可能是任何合法插件 id 的目录名，不会与真实插件撞名。
+const PLUGIN_STAGING_PREFIX = '.staging-'
+const PLUGIN_BACKUP_PREFIX = '.backup-'
+
+/** 暂存目录：插件的新版本先落在这里。 */
+export function pluginStagingDir(pluginId: string): string {
+  return `${PLUGINS_DIR}/${PLUGIN_STAGING_PREFIX}${pluginId}`
+}
+
+/** 备份目录：切换过程中旧版本临时改名停在这里。 */
+export function pluginBackupDir(pluginId: string): string {
+  return `${PLUGINS_DIR}/${PLUGIN_BACKUP_PREFIX}${pluginId}`
+}
+
+/** 递归删除目录（不存在时静默忽略）。 */
+async function removeDirRecursive(dir: string): Promise<void> {
+  try {
+    const entries = await readDir(dir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+    for (const e of entries as any[]) {
+      const child = `${dir}/${e.name}`
+      if (e.isDir) {
+        await removeDirRecursive(child)
+      } else {
+        try {
+          await remove(child as any, {
+            baseDir: BaseDirectory.AppLocalData,
+          } as any)
+        } catch {}
+      }
+    }
+  } catch {}
+  try {
+    await remove(dir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+  } catch {}
+}
+
+/**
+ * 把暂存目录切换为正式目录。
+ * - 正式目录已存在：先改名为备份目录，再把暂存目录改名过来；
+ * - 改名失败：把备份目录改回原名，旧版本完整保留；
+ * - 成功后**不删**备份目录：备份要留到 Store 登记成功之后才能清理，
+ *   否则"磁盘已切换、记录没写进去"时就没有可回滚的旧版本了。
+ *   调用方负责在成功后调用 cleanupPluginBackupDir。
+ */
+async function promoteStagedDir(
+  pluginId: string,
+  stagingDir: string,
+  finalDir: string,
+): Promise<void> {
+  const backupDir = pluginBackupDir(pluginId)
+  // 清理上次可能残留的备份目录（崩溃恢复）
+  await removeDirRecursive(backupDir)
+
+  let hadOld = false
+  try {
+    hadOld = await exists(finalDir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+  } catch {
+    hadOld = false
+  }
+
+  if (hadOld) {
+    await rename(finalDir as any, backupDir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+  }
+  try {
+    await rename(stagingDir as any, finalDir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+  } catch (e) {
+    // 回滚：旧目录改名回去，保证失败后旧版本仍然可用
+    if (hadOld) {
+      try {
+        await rename(backupDir as any, finalDir as any, {
+          baseDir: BaseDirectory.AppLocalData,
+        } as any)
+      } catch {}
+    }
+    throw e
+  }
+}
+
+/** Store 登记成功后清理备份目录（切换已定型，旧版本可以丢弃）。 */
+async function cleanupPluginBackupDir(pluginId: string): Promise<void> {
+  await removeDirRecursive(pluginBackupDir(pluginId))
+}
+
+/**
+ * Store 登记失败时的回滚：删掉刚切换上去的新目录，把旧目录改名回来。
+ * 失败也不抛错——回滚本身出错时只能靠激活期的摘要复验兜底（fail-closed）。
+ */
+async function rollbackPromotedDir(
+  pluginId: string,
+  finalDir: string,
+): Promise<void> {
+  try {
+    await removeDirRecursive(finalDir)
+    await rename(pluginBackupDir(pluginId) as any, finalDir as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+  } catch {}
+}
+
 // ===== 已安装插件状态管理（仅处理数据结构与持久化，不关心 UI） =====
 
 // 从 Store 中读取已安装插件映射
@@ -135,6 +260,25 @@ export async function saveInstalledPlugins(
   } catch {
     // 持久化失败时静默忽略，由上层决定是否提示
   }
+}
+
+/**
+ * 写入 Store 并**把失败抛出来**。
+ *
+ * 与 saveInstalledPlugins 的区别：后者吞掉异常（老行为，供 UI 层使用）；
+ * 安装链路需要知道"登记失败"——磁盘上的新版本已经就位，但记录没写进去，
+ * 两者不一致时激活期的摘要复验会拒绝加载，用户看到的是"插件装了却用不了"。
+ * 因此安装链路用这个严格版本，失败时回滚目录切换。
+ */
+async function saveInstalledPluginsStrict(
+  store: Store | null,
+  map: Record<string, InstalledPlugin>,
+): Promise<void> {
+  if (!store) return
+  const old = ((await store.get('plugins')) as any) || {}
+  old.installed = map
+  await store.set('plugins', old)
+  await store.save()
 }
 
 // ===== 扩展启用状态按库隔离 =====
@@ -482,6 +626,35 @@ export function resolvePluginManifestUrl(
   return null
 }
 
+// 从市场索引中取出某个已安装插件的**钉死摘要**（跨来源信任锚）。
+//
+// 为什么更新链路必须走这里：
+// - 首次安装由扩展面板把索引里的 install.sha256 传给安装核心；
+// - 更新链路过去**没有**传，导致安装核心只能退化为 manifest 自声明的 integrity。
+//   但 manifest 与 main.js 是同源同次下载的：攻击者控制仓库/CDN 后两者可同时替换，
+//   "摘要一致"的恒等式恒成立，等于没有校验。
+//
+// 因此：索引里取不到钉死摘要时**必须抛错拒绝更新**，不允许回退到 manifest 自声明值。
+// 插件已被下架/改名（索引里查不到）同样拒绝——无校验地安装是更坏的结果。
+export function resolvePinnedUpdateSha256(
+  p: { id: string },
+  market: InstallableItem[],
+): string {
+  const item = (market || []).find((it) => it && it.id === p.id)
+  if (!item) {
+    throw new Error(
+      `插件 "${p.id}" 已不在扩展市场索引中，已拒绝更新（无法取得钉死摘要，不做无校验安装）`,
+    )
+  }
+  const pinned = normalizeSha256Hex(item.install?.sha256)
+  if (!pinned) {
+    throw new Error(
+      `扩展市场索引未钉死 "${p.id}" 的 SHA-256，已拒绝更新（不提供"无摘要也放行"的降级路径）`,
+    )
+  }
+  return pinned
+}
+
 // 拉取远端 manifest 并读出 version 字段
 export async function fetchRemoteManifestVersion(
   url: string,
@@ -634,65 +807,76 @@ export async function installPluginFromGitCore(
     )
   }
 
-  // 保存主文件与 manifest
+  // ===== 落盘：先写暂存目录，校验通过后再切换到正式目录 =====
+  // 目录切换前不碰正式目录：失败时旧版本原地保留，不会出现
+  // "目录已删、Store 仍指向不存在的 dir"的坏状态（见 promoteStagedDir 注释）。
   const dir = `${PLUGINS_DIR}/${pluginId}`
-  await mkdir(dir as any, {
+  const stagingDir = pluginStagingDir(pluginId)
+  // 清理上次崩溃残留的暂存目录
+  await removeDirRecursive(stagingDir)
+  await mkdir(stagingDir as any, {
     baseDir: BaseDirectory.AppLocalData,
     recursive: true,
   } as any)
-  await writeTextFile(
-    `${dir}/manifest.json` as any,
-    JSON.stringify(manifest, null, 2),
-    { baseDir: BaseDirectory.AppLocalData } as any,
-  )
-  // 按字节落盘，保证"校验过的字节"与"落盘的字节"完全一致
-  await writeFile(`${dir}/${mainRel}` as any, mainBytes, {
-    baseDir: BaseDirectory.AppLocalData,
-  } as any)
+  try {
+    await writeTextFile(
+      `${stagingDir}/manifest.json` as any,
+      JSON.stringify(manifest, null, 2),
+      { baseDir: BaseDirectory.AppLocalData } as any,
+    )
+    // 按字节落盘，保证"校验过的字节"与"落盘的字节"完全一致
+    await writeFile(`${stagingDir}/${mainRel}` as any, mainBytes, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
 
-  // 下载资源文件。
-  // 下载失败沿用旧行为（告警后跳过）；但摘要不匹配必须中止整个安装：
-  // 已落盘的文件不会被登记进 Store，因此不会被激活，残留目录是惰性的。
-  const assetBase = parsed.manifestUrl.replace(/manifest\.json$/i, '')
-  for (const raw of assetList) {
-    let rel: string
-    try {
-      rel = sanitizePluginRelPath(raw, '')
-    } catch (e) {
-      console.warn(`[Extensions] 跳过非法资源路径: ${String(raw)}`, e)
-      continue
-    }
-    if (!rel) continue
-    const assetUrl = assetBase + rel
-    assertHttpsPluginUrl(assetUrl, rel)
-    let data: Uint8Array
-    try {
-      await ensurePluginPath(dir, rel)
-      data = await fetchBinarySmart(assetUrl)
-    } catch (e) {
-      console.warn(`[Extensions] 资源下载失败: ${rel}`, e)
-      continue
-    }
-    if (data.byteLength > MAX_PLUGIN_ASSET_BYTES) {
-      console.warn(`[Extensions] 跳过超限资源: ${rel} (${data.byteLength} bytes)`)
-      continue
-    }
-    const expectedAsset = integrity.get(rel)
-    if (expectedAsset) {
-      const actual = sha256Hex(data)
-      if (actual !== expectedAsset) {
-        throw new Error(
-          `扩展资源 SHA-256 校验失败: ${rel}（期望 ${expectedAsset}，实际 ${actual}）`,
-        )
+    // 下载资源文件。
+    // 下载失败沿用旧行为（告警后跳过）；但摘要不匹配必须中止整个安装：
+    // 已落盘的文件不会被登记进 Store，因此不会被激活，残留目录是惰性的。
+    const assetBase = parsed.manifestUrl.replace(/manifest\.json$/i, '')
+    for (const raw of assetList) {
+      let rel: string
+      try {
+        rel = sanitizePluginRelPath(raw, '')
+      } catch (e) {
+        console.warn(`[Extensions] 跳过非法资源路径: ${String(raw)}`, e)
+        continue
+      }
+      if (!rel) continue
+      const assetUrl = assetBase + rel
+      assertHttpsPluginUrl(assetUrl, rel)
+      let data: Uint8Array
+      try {
+        await ensurePluginPath(stagingDir, rel)
+        data = await fetchBinarySmart(assetUrl)
+      } catch (e) {
+        console.warn(`[Extensions] 资源下载失败: ${rel}`, e)
+        continue
+      }
+      if (data.byteLength > MAX_PLUGIN_ASSET_BYTES) {
+        console.warn(`[Extensions] 跳过超限资源: ${rel} (${data.byteLength} bytes)`)
+        continue
+      }
+      const expectedAsset = integrity.get(rel)
+      if (expectedAsset) {
+        const actual = sha256Hex(data)
+        if (actual !== expectedAsset) {
+          throw new Error(
+            `扩展资源 SHA-256 校验失败: ${rel}（期望 ${expectedAsset}，实际 ${actual}）`,
+          )
+        }
+      }
+      try {
+        await writeFile(`${stagingDir}/${rel}` as any, data, {
+          baseDir: BaseDirectory.AppLocalData,
+        } as any)
+      } catch (e) {
+        console.warn(`[Extensions] 资源写入失败: ${rel}`, e)
       }
     }
-    try {
-      await writeFile(`${dir}/${rel}` as any, data, {
-        baseDir: BaseDirectory.AppLocalData,
-      } as any)
-    } catch (e) {
-      console.warn(`[Extensions] 资源写入失败: ${rel}`, e)
-    }
+  } catch (e) {
+    // 暂存目录里的半成品没有意义，直接清掉；正式目录未被动过。
+    await removeDirRecursive(stagingDir)
+    throw e
   }
 
   const enabled =
@@ -715,9 +899,20 @@ export async function installPluginFromGitCore(
     mainSha256,
   }
 
-  const map = await loadInstalledPlugins(ctx.store)
-  map[pluginId] = record
-  await saveInstalledPlugins(ctx.store, map)
+  // 切换目录：只有校验全部通过、且切换成功后，才登记到 Store。
+  // Store 登记失败（抛错）时把旧目录改名回去，保证磁盘与记录一致。
+  await promoteStagedDir(pluginId, stagingDir, dir)
+  try {
+    const map = await loadInstalledPlugins(ctx.store)
+    map[pluginId] = record
+    await saveInstalledPluginsStrict(ctx.store, map)
+  } catch (e) {
+    console.warn('[Extensions] 安装后写入 Store 失败，回滚目录切换', e)
+    await rollbackPromotedDir(pluginId, dir)
+    throw e
+  }
+  // 记录已就位，旧版本备份可以丢弃
+  await cleanupPluginBackupDir(pluginId)
   return record
 }
 
@@ -816,10 +1011,31 @@ export async function installPluginFromLocalCore(
     }
   }
 
+  // 本地安装同样走"先装后切"：复制到暂存目录后再切换，
+  // 避免复制中途失败把已有版本覆盖成半成品。
   const dir = `${PLUGINS_DIR}/${pluginId}`
-  await copyDirRecursive(sourcePath, dir)
+  const stagingDir = pluginStagingDir(pluginId)
+  await removeDirRecursive(stagingDir)
+  try {
+    await copyDirRecursive(sourcePath, stagingDir)
+  } catch (e) {
+    await removeDirRecursive(stagingDir)
+    throw e
+  }
 
   const mainRel = sanitizePluginRelPath(manifest.main, 'main.js')
+  // 本地安装没有跨来源信任锚，但仍记录落盘主文件的摘要：
+  // 激活期复验据此发现"装完之后被替换"的 main.js（见 pluginHost.readPluginMainCode）。
+  let mainSha256: string | undefined
+  try {
+    const bytes = await readFile(`${stagingDir}/${mainRel}` as any, {
+      baseDir: BaseDirectory.AppLocalData,
+    } as any)
+    mainSha256 = sha256Hex(bytes)
+  } catch {
+    // 主文件读不到：留空，激活期按"未校验"分支处理
+  }
+
   const enabled =
     opt && typeof opt.enabled === 'boolean' ? opt.enabled : true
   const showInMenuBar =
@@ -837,10 +1053,19 @@ export async function installPluginFromLocalCore(
     description: manifest.description,
     manifestUrl: '', // 本地安装没有 URL
     permissions: normalizePluginPermissions(manifest.permissions),
+    mainSha256,
   }
 
-  const map = await loadInstalledPlugins(ctx.store)
-  map[pluginId] = record
-  await saveInstalledPlugins(ctx.store, map)
+  await promoteStagedDir(pluginId, stagingDir, dir)
+  try {
+    const map = await loadInstalledPlugins(ctx.store)
+    map[pluginId] = record
+    await saveInstalledPluginsStrict(ctx.store, map)
+  } catch (e) {
+    console.warn('[Extensions] 本地安装后写入 Store 失败，回滚目录切换', e)
+    await rollbackPromotedDir(pluginId, dir)
+    throw e
+  }
+  await cleanupPluginBackupDir(pluginId)
   return record
 }

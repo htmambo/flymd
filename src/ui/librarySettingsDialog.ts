@@ -7,8 +7,9 @@ import { getLibraries, getActiveLibraryId, applyLibrariesSettings, getLibSwitche
 import { getFolderTemplates, saveFolderTemplates, scanLibraryForFoldersAndTemplates, type FolderTemplateConfig } from '../core/folderTemplates'
 import { DEFAULT_METADATA_LABELS, normalizeMetadataLabelMap, parseMetadataLabelMapText, stringifyMetadataLabelMap, type MetadataLabelMap } from '../core/metadataLabels'
 import { openRenameDialog } from './linkDialogs'
-import { ask, open } from '@tauri-apps/plugin-dialog'
+import { ask } from '@tauri-apps/plugin-dialog'
 import { normalizePath as normalizeFsPath } from '../core/fsSafe'
+import { pickLibraryRoot as pickLibraryRootNative } from '../core/libraryScope'
 import { exportLibraryConfig, hasLibraryCredentials } from '../core/libraryExport'
 import { NotificationManager } from '../core/uiNotifications'
 
@@ -57,14 +58,17 @@ async function confirmDialog(message: string, title: string): Promise<boolean> {
   try { return typeof confirm === 'function' ? !!confirm(message) : false } catch { return false }
 }
 
+// 选库目录：走 Rust 侧的原生对话框（命令 pick_library_root）。
+//
+// 为什么不用前端 plugin-dialog 的 open({directory:true})：
+// 前端选出的路径渲染层可以随意伪造，后端若照单全收就等于允许「自我授权
+// 全盘读写」。改由 Rust 在内部弹原生对话框，用户意图由对话框证明。
 async function pickLibraryRoot(): Promise<string | null> {
   try {
-    if (typeof open !== 'function') return null
-    const sel = await open({ directory: true, multiple: false } as any)
-    if (!sel) return null
-    const raw = Array.isArray(sel) ? (sel[0] || '') : sel
-    const p = String(normalizeFsPath(raw) || '').trim()
-    return p || null
+    const p = await pickLibraryRootNative()
+    if (!p) return null
+    const norm = String(normalizeFsPath(p) || '').trim()
+    return norm || null
   } catch {
     return null
   }

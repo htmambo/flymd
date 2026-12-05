@@ -168,6 +168,25 @@ export class HighlightCodeBlockNodeView implements NodeView {
 
   // 语言选择器常驻显示（visibility 默认 visible，不做显隐切换）
   private setupLangSelector() {
+    // 安全整改 F-1.5：下拉项一律用 DOM API 构建，不拼 innerHTML。
+    // filter 是用户在下拉框里输入的原文，它同时会进入 data-lang 属性与
+    // "使用 xxx" 文案；用 innerHTML 拼进去等于给用户一个 XSS 入口
+    //（例如输入 <img onerror=...>）。
+    const buildItem = (langId: string, icon: string, label: string): HTMLElement => {
+      const item = document.createElement('div')
+      item.className = 'code-lang-item'
+      // dataset 赋值天然转义，无需手动 escape
+      item.dataset.lang = langId
+      const iconEl = document.createElement('span')
+      iconEl.className = 'code-lang-icon'
+      iconEl.textContent = icon
+      const nameEl = document.createElement('span')
+      nameEl.className = 'code-lang-name'
+      nameEl.textContent = label
+      item.append(iconEl, nameEl)
+      return item
+    }
+
     // 渲染下拉列表
     const renderDropdown = (filter: string = '') => {
       const lowerFilter = filter.toLowerCase()
@@ -178,20 +197,15 @@ export class HighlightCodeBlockNodeView implements NodeView {
           )
         : POPULAR_LANGUAGES
 
-      this.langDropdown.innerHTML = filtered.map(l =>
-        `<div class="code-lang-item" data-lang="${l.id}">
-          <span class="code-lang-icon">${l.icon}</span>
-          <span class="code-lang-name">${l.name}</span>
-        </div>`
-      ).join('')
+      const frag = document.createDocumentFragment()
+      for (const l of filtered) frag.appendChild(buildItem(l.id, l.icon, l.name))
+      this.langDropdown.replaceChildren(frag)
 
       // 如果有过滤文本但没有匹配项，显示自定义语言选项
       if (filter && filtered.length === 0) {
-        this.langDropdown.innerHTML = `
-          <div class="code-lang-item" data-lang="${filter}">
-            <span class="code-lang-icon">📝</span>
-            <span class="code-lang-name">使用 "${filter}"</span>
-          </div>`
+        this.langDropdown.replaceChildren(
+          buildItem(filter, '📝', `使用 "${filter}"`),
+        )
       }
     }
 
