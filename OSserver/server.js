@@ -64,6 +64,27 @@ const ROOM_SWEEP_INTERVAL_MS = Math.max(200, Math.min(30000, Math.floor(ROOM_TTL
 // 每次 update 都把全文广播给全房间，20×60×1MB×20 接收者 = 数十 GB/10s。
 const ROOM_UPDATES_PER_WINDOW = parseInt(process.env.COLLAB_OS_ROOM_UPDATES_PER_WINDOW || '100', 10)
 
+// —— 口令哈希（scrypt）———————————————————————————————————————————
+// 房间口令改用 scrypt（慢 KDF）+ 每房间独立随机盐：
+// 单轮 SHA-256 可被 GPU 秒级穷举，且同一部署共用一把盐会让不同部署的哈希可被彩虹表关联。
+// 参数固定写死，不从环境变量读取，避免部署方误配成弱参数。
+const SCRYPT_N = 16384
+const SCRYPT_R = 8
+const SCRYPT_P = 1
+const SCRYPT_KEYLEN = 64
+const SCRYPT_SALT_BYTES = 16
+const SCRYPT_MAXMEM = 64 * 1024 * 1024
+const SCRYPT_PREFIX = 'scrypt$'
+// 并发 scrypt 上限：libuv 线程池默认 4 个线程，超出的请求只会排队并占住连接
+const HASH_CONCURRENCY = parseInt(process.env.COLLAB_OS_HASH_CONCURRENCY || '4', 10)
+
+// —— 广播背压 ————————————————————————————————————————————————
+// 慢消费者（不读 socket）会让服务端发送缓冲单调增长直至内存耗尽；
+// 静默丢弃 update 会让协同状态失步，因此超过阈值直接断开该连接（1013 Try Again Later），
+// 客户端重连后会重新拉取快照，语义明确。
+const MAX_CLIENT_BUFFERED_BYTES = 4 * 1024 * 1024
+const SLOW_CONSUMER_CLOSE_CODE = 1013
+
 // —— 连接数上限 ————————————————————————————————————————————————
 // 未认证连接也会占资源（socket、握手缓冲、定时器），必须有全局与 per-IP 上限。
 const MAX_CONNECTIONS = parseInt(process.env.COLLAB_OS_MAX_CONNECTIONS || '1000', 10)
@@ -76,9 +97,106 @@ function isTruthy(value) {
   return s === '1' || s === 'true' || s === 'yes' || s === 'on'
 }
 
-function hashPassword(password) {
+// 轻量信号量：限制并发 scrypt 数量。
+// libuv 线程池默认 4 个线程；并发哈希超过该值只会排队并占住请求，
+// 这里显式限流，保证登录高峰时事件循环仍然可响应（与 web/server 的做法一致）。
+class HashSemaphore {
+  constructor(limit) {
+    this.limit = limit
+    this.active = 0
+    this.waiters = []
+  }
+
+  async acquire() {
+    if (this.active >= this.limit) {
+      await new Promise((resolve) => this.waiters.push(resolve))
+    }
+    this.active++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.active--
+      const next = this.waiters.shift()
+      if (next) next()
+    }
+  }
+}
+
+const hashSemaphore = new HashSemaphore(HASH_CONCURRENCY)
+
+// 口令哈希：scrypt（慢 KDF）+ 每房间独立随机盐。
+// 旧实现是单轮 SHA-256 + 全局盐：可被 GPU 秒级穷举，且多个部署复用同一
+// COLLAB_OS_PASSWORD_SALT 时同一口令产生同一哈希，可跨部署做彩虹表关联。
+// 新格式：scrypt$<saltB64>$<hashB64>（标准 base64），盐随房间生成、只存在内存。
+// 用异步 API（libuv 线程池）而非同步版：同步版会阻塞事件循环。
+function scryptDerive(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(
+      String(password || ''),
+      salt,
+      SCRYPT_KEYLEN,
+      { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: SCRYPT_MAXMEM },
+      (err, key) => {
+        if (err) reject(err)
+        else resolve(key)
+      }
+    )
+  })
+}
+
+// 旧格式哈希（单轮 SHA-256 + 全局盐，无前缀）。
+// 只用于校验历史格式的凭据：同一进程运行期内仍存活的旧房间必须继续能用旧口令登录。
+function legacyHashPassword(password) {
   const p = String(password || '')
   return crypto.createHash('sha256').update(PASSWORD_SALT + ':' + p, 'utf8').digest('hex')
+}
+
+// 生成房间口令哈希：scrypt$<saltB64>$<hashB64>
+// salt 由调用方生成并随房间保存，保证每个房间一把独立随机盐；
+// 省略 salt 时自行生成一把随机盐。
+async function hashPassword(password, salt) {
+  const s = Buffer.isBuffer(salt) && salt.length > 0 ? salt : crypto.randomBytes(SCRYPT_SALT_BYTES)
+  const release = await hashSemaphore.acquire()
+  try {
+    const key = await scryptDerive(password, s)
+    return SCRYPT_PREFIX + s.toString('base64') + '$' + key.toString('base64')
+  } finally {
+    release()
+  }
+}
+
+// 校验口令：按哈希格式前缀分派。
+//   scrypt$ 前缀 → scrypt 校验（盐从哈希串中取出）
+//   无前缀（旧格式）→ 单轮 SHA-256 校验
+async function verifyPassword(password, storedHash) {
+  const stored = String(storedHash || '')
+  if (stored.startsWith(SCRYPT_PREFIX)) {
+    const parts = stored.split('$')
+    if (parts.length !== 3) return false
+    const salt = Buffer.from(parts[1], 'base64')
+    const expected = Buffer.from(parts[2], 'base64')
+    if (salt.length !== SCRYPT_SALT_BYTES || expected.length !== SCRYPT_KEYLEN) return false
+    let key
+    try {
+      const release = await hashSemaphore.acquire()
+      try {
+        key = await scryptDerive(password, salt)
+      } finally {
+        release()
+      }
+    } catch {
+      return false
+    }
+    if (key.length !== expected.length) return false
+    try {
+      return crypto.timingSafeEqual(key, expected)
+    } catch {
+      return false
+    }
+  }
+  // 旧格式：单轮 SHA-256 + 全局盐
+  return safeEqual(legacyHashPassword(password), stored)
 }
 
 // 口令哈希比较走定时安全比较，避免按字节比较带来的时序侧信道
@@ -252,12 +370,95 @@ const clientLocks = new Map()
 // 房间名保留表（有界 LRU）：房间被回收后仍保留口令哈希一段时间，防止同名抢注
 const reservedRooms = new Map()
 
+// 慢消费者断开计数：暴露给测试与运维观测
+let slowConsumerDisconnects = 0
+
+// —— 房间解析互斥 ————————————————————————————————————————————
+// 原实现里「查房间 → 校验口令 → 建房间」全程同步，天然原子。
+// scrypt 是异步 KDF：await 期间另一个连接可能已建好同名房间，
+// 此时直接 rooms.set 会覆盖它，先到的客户端被孤立在自己的状态副本里
+// （内容不互通、锁也分裂）。因此同名房间的解析必须串行化。
+// 锁按房间名分片：不同房间互不阻塞。
+const roomLocks = new Map()
+
+function withRoomLock(room, fn) {
+  const prev = roomLocks.get(room) || Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  roomLocks.set(room, gate)
+  return prev.then(() => fn(), () => fn()).finally(() => {
+    release()
+    if (roomLocks.get(room) === gate) roomLocks.delete(room)
+  })
+}
+
+// 解析目标房间并校验口令。
+// 返回 { ok: true, target } 或 { ok: false, reason }。
+// 调用方必须持有同名房间锁（withRoomLock）。
+async function resolveRoomTarget(room, password, ws) {
+  let target = rooms.get(room)
+  if (!target) {
+    // 房间已回收但名字仍在保留期内：必须用原口令重新注册，
+    // 否则攻击者可以在房间回收后抢注同名、夺走老用户的房间。
+    const reserved = reservedRooms.get(room)
+    let reclaim = false
+    if (reserved) {
+      if (Date.now() >= reserved.expiresAt) {
+        // 保留期已过：名字可以重新注册
+        reservedRooms.delete(room)
+      } else {
+        // 兼容旧格式凭据：哈希按前缀分派校验（scrypt$ 新格式 / 旧 sha256 格式）
+        const ok = await verifyPassword(password, reserved.passwordHash)
+        if (!ok) return { ok: false, reason: 'invalid_password' }
+        // 口令匹配：稍后认领该房间名（必须等房间真正建好再删保留记录）
+        reclaim = true
+      }
+    }
+    if (rooms.size >= MAX_ROOMS) return { ok: false, reason: 'too_many_rooms' }
+    // 新房间：每个房间一把独立的 16 字节随机盐
+    const passwordSalt = crypto.randomBytes(SCRYPT_SALT_BYTES)
+    const passwordHash = await hashPassword(password, passwordSalt)
+    // scrypt 期间连接可能已断开：此时不建房间，避免留下无主房间
+    if (ws.readyState !== WebSocket.OPEN) return { ok: false, reason: 'closed' }
+    target = {      passwordHash,
+      passwordSalt,
+      content: '',
+      clients: new Set(),
+      meta: new Map(),
+      locks: new Map(),
+      emptySince: 0,
+      updateWindowStart: Date.now(),
+      updateCountInWindow: 0
+    }
+    rooms.set(room, target)
+    // 房间建成后才移除保留记录，避免因 MAX_ROOMS 等失败路径丢掉保留期
+    if (reclaim) reservedRooms.delete(room)
+  } else {
+    // 已有房间：按哈希前缀分派校验（新 scrypt$ 格式 / 旧 sha256 格式）
+    const ok = await verifyPassword(password, target.passwordHash)
+    if (!ok) return { ok: false, reason: 'invalid_password' }
+  }
+  return { ok: true, target }
+}
+
 function broadcastToRoom(roomCode, payload) {
   const state = rooms.get(roomCode)
   if (!state) return
   const data = JSON.stringify(payload)
   for (const client of state.clients) {
     if (client.readyState === WebSocket.OPEN) {
+      // 背压：客户端读得比广播慢时，服务端发送缓冲会单调增长直到内存耗尽。
+      // 超过阈值直接断开该连接（1013 Try Again Later），让客户端重连并重新同步；
+      // 静默丢弃 update 会让协同状态失步（客户端以为同步了，实际没有）。
+      const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0
+      if (buffered > MAX_CLIENT_BUFFERED_BYTES) {
+        slowConsumerDisconnects++
+        console.warn(
+          '[os-collab] slow consumer disconnected: room=' + roomCode + ' buffered=' + buffered
+        )
+        closeWs(client, SLOW_CONSUMER_CLOSE_CODE, 'slow consumer')
+        continue
+      }
       try {
         client.send(data)
       } catch {}
@@ -464,7 +665,9 @@ async function handleWsConnection(ws, req, query, clientIp, slot) {
 
   // 完成认证：校验房间口令、限流、创建/加入房间，并推送初始快照。
   // 返回 true 表示认证成功，false 表示已回错误并关闭连接。
-  function doAuth(auth) {
+  // 口令校验走 scrypt（异步 KDF），因此本函数是 async：
+  // 同一连接的消息由 messageChain 串行化，保证 auth 之后的业务消息不会被抢跑丢弃。
+  async function doAuth(auth) {
     const room = String(auth.room || query.room || '').trim()
     const password = String(auth.password || '').trim()
     name = truncateText(String(auth.name || urlName || '').trim() || '匿名', MAX_NAME_LENGTH)
@@ -481,70 +684,54 @@ async function handleWsConnection(ws, req, query, clientIp, slot) {
       return false
     }
 
-    let target = rooms.get(room)
-    const pwdHash = hashPassword(password)
-    if (!target) {
-      // 房间已回收但名字仍在保留期内：必须用原口令重新注册，
-      // 否则攻击者可以在房间回收后抢注同名、夺走老用户的房间。
-      const reserved = reservedRooms.get(room)
-      let reclaim = false
-      if (reserved) {
-        if (Date.now() >= reserved.expiresAt) {
-          // 保留期已过：名字可以重新注册
-          reservedRooms.delete(room)
-        } else if (!safeEqual(reserved.passwordHash, pwdHash)) {
-          recordAuthFailure(ip, room)
-          sendWs(ws, { type: 'error', code: 'bad_password', message: '房间密码错误' })
-          closeWs(ws, 4001, 'invalid password')
-          return false
-        } else {
-          // 口令匹配：稍后认领该房间名（必须等房间真正建好再删保留记录）
-          reclaim = true
-        }
+    // 房间解析、口令校验与客户端登记在同名房间锁内串行执行：
+    // scrypt 是异步 KDF，不加锁会让并发连接的检查-创建序列交错，
+    // 后到的连接覆盖先到的房间状态，把先到的客户端孤立出去。
+    const resolved = await withRoomLock(room, async () => {
+      const r = await resolveRoomTarget(room, password, ws)
+      if (!r.ok) return r
+      const target = r.target
+      // scrypt 校验期间连接可能已断开：此时不能再把客户端登记进房间，
+      // 否则会留下一个永远不会被 cleanupClient 回收的幽灵客户端。
+      if (ws.readyState !== WebSocket.OPEN) return { ok: false, reason: 'closed' }
+      if (target.clients.size >= MAX_CLIENTS_PER_ROOM) return { ok: false, reason: 'room_full' }
+
+      roomCode = room
+      state = target
+      authenticated = true
+      clearTimeout(authTimer)
+      // 已认证的连接不再占用「认证前」并发名额
+      if (preAuthSlot) preAuthSlot.release()
+      clearRoomAuthFailures(room)
+
+      clientLocks.set(ws, { room: roomCode, blocks: new Set() })
+      state.clients.add(ws)
+      state.meta.set(ws, { name, ip })
+      state.emptySince = 0
+      return { ok: true, target }
+    })
+
+    if (!resolved.ok) {
+      if (resolved.reason === 'invalid_password') {
+        recordAuthFailure(ip, room)
+        sendWs(ws, { type: 'error', code: 'bad_password', message: '房间密码错误' })
+        closeWs(ws, 4001, 'invalid password')
+        return false
       }
-      if (rooms.size >= MAX_ROOMS) {
+      if (resolved.reason === 'too_many_rooms') {
         sendWs(ws, { type: 'error', code: 'too_many_rooms', message: '房间数量已达上限' })
         closeWs(ws, 4029, 'too many rooms')
         return false
       }
-      target = {
-        passwordHash: pwdHash,
-        content: '',
-        clients: new Set(),
-        meta: new Map(),
-        locks: new Map(),
-        emptySince: 0,
-        updateWindowStart: Date.now(),
-        updateCountInWindow: 0
+      if (resolved.reason === 'room_full') {
+        sendWs(ws, { type: 'error', code: 'room_full', message: '房间人数已达上限' })
+        closeWs(ws, 4029, 'room full')
+        return false
       }
-      rooms.set(room, target)
-      // 房间建成后才移除保留记录，避免因 MAX_ROOMS 等失败路径丢掉保留期
-      if (reclaim) reservedRooms.delete(room)
-    } else if (!safeEqual(target.passwordHash, pwdHash)) {
-      recordAuthFailure(ip, room)
-      sendWs(ws, { type: 'error', code: 'bad_password', message: '房间密码错误' })
-      closeWs(ws, 4001, 'invalid password')
+      // 连接在 KDF 期间已断开：静默收尾
       return false
     }
-
-    if (target.clients.size >= MAX_CLIENTS_PER_ROOM) {
-      sendWs(ws, { type: 'error', code: 'room_full', message: '房间人数已达上限' })
-      closeWs(ws, 4029, 'room full')
-      return false
-    }
-
-    roomCode = room
-    state = target
-    authenticated = true
-    clearTimeout(authTimer)
-    // 已认证的连接不再占用「认证前」并发名额
-    if (preAuthSlot) preAuthSlot.release()
-    clearRoomAuthFailures(room)
-
-    clientLocks.set(ws, { room: roomCode, blocks: new Set() })
-    state.clients.add(ws)
-    state.meta.set(ws, { name, ip })
-    state.emptySince = 0
+    const target = resolved.target
 
     sendWs(ws, { type: 'auth_ok' })
     sendWs(ws, { type: 'snapshot', content: state.content || '' })
@@ -560,7 +747,18 @@ async function handleWsConnection(ws, req, query, clientIp, slot) {
     return true
   }
 
+  // 消息按到达顺序串行处理。
+  // 口令校验走异步 scrypt，若并发处理，auth 之后紧跟的业务消息可能在
+  // 认证完成前被当作「未认证」丢弃；串行化保证认证先于后续业务消息生效。
+  let messageChain = Promise.resolve()
+
   ws.on('message', (data) => {
+    messageChain = messageChain
+      .then(() => handleMessage(data))
+      .catch(() => {})
+  })
+
+  async function handleMessage(data) {
     try {
       const size =
         typeof data === 'string'
@@ -596,7 +794,7 @@ async function handleWsConnection(ws, req, query, clientIp, slot) {
     // 认证门禁：未通过 auth 前，只接受首帧 auth 消息，其余一律忽略。
     if (!authenticated) {
       if (msg.type === 'auth') {
-        doAuth(msg)
+        await doAuth(msg)
       }
       return
     }
@@ -757,7 +955,7 @@ async function handleWsConnection(ws, req, query, clientIp, slot) {
       } catch {}
       return
     }
-  })
+  }
 
   const releaseCounted = () => {
     if (preAuthSlot) preAuthSlot.release()
@@ -780,7 +978,10 @@ function handleHttp(req, res) {
   // WHATWG URL：req.url 通常是相对路径，需给一个 base（host 仅用于补全，不参与路由判断）
   const pathname = new URL(req.url || '/', 'http://localhost').pathname
   if (pathname === '/health') {
-    const body = Buffer.from(JSON.stringify({ ok: true }), 'utf8')
+    const body = Buffer.from(
+      JSON.stringify({ ok: true, slowConsumerDisconnects }),
+      'utf8'
+    )
     res.statusCode = 200
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
     res.setHeader('Content-Length', String(body.length))
@@ -917,4 +1118,22 @@ if (require.main === module) {
   main()
 }
 
-module.exports = { main }
+module.exports = {
+  main,
+  // —— 测试可观测接口 ——
+  // 口令哈希：hashPassword 生成 / verifyPassword 按前缀分派校验
+  hashPassword,
+  verifyPassword,
+  legacyHashPassword,
+  // 慢消费者断开计数（广播背压）
+  getSlowConsumerDisconnects: () => slowConsumerDisconnects,
+  // 房间表与广播函数（测试用：注入假客户端验证背压断开）
+  __rooms: rooms,
+  __broadcastToRoom: broadcastToRoom,
+  __constants: {
+    MAX_CLIENT_BUFFERED_BYTES,
+    SLOW_CONSUMER_CLOSE_CODE,
+    SCRYPT_SALT_BYTES,
+    SCRYPT_KEYLEN
+  }
+}

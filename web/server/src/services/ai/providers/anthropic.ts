@@ -6,8 +6,15 @@
  * - 本 adapter 把 OpenAI ChatRequest 转换 → Anthropic body,再把响应转回 OpenAI
  *
  * 不支持的字段在转换时跳过,日志记录警告。
+ *
+ * 出站安全:裸 fetch 已换成 safeFetch(utils/safeFetch.ts):
+ *  - 请求前重新校验 baseUrl(协议 + DNS 解析 + 逐 IP 黑名单);
+ *  - 校验通过的 IP 锁定到实际连接(消除 DNS rebinding TOCTOU);
+ *  - 手动处理重定向,每一跳重新走完整校验。
+ * 校验口径:allowPrivate=false(公网 https 端点)。
  */
 
+import { safeFetch } from "../../../utils/safeFetch.js";
 import type {
   ChatRequest,
   ChatResponse,
@@ -74,10 +81,30 @@ function newId(): string {
   return "chatcmpl-" + Math.random().toString(36).slice(2, 14);
 }
 
+/**
+ * 统一的出站请求入口(SSRF 安全)
+ *
+ * allowPrivate=false:Anthropic 端点应为公网 https。
+ * 流式走 stream:true,body 保持活的流(否则 SSE 会被整体缓冲,失去渐进输出)。
+ *
+ * timeoutMs 显式放大到 5 分钟:safeFetch 的超时是**socket 空闲超时**,
+ * 而非总时长。非流式请求在模型生成期间 socket 上没有任何数据流动,
+ * 用默认 60s 会把正常的慢速补全误杀。
+ */
+const PROVIDER_TIMEOUT_MS = 300_000;
+
+async function outboundFetch(url: string, init: RequestInit, stream = false): Promise<Response> {
+  return await safeFetch(url, init, {
+    allowPrivate: false,
+    stream,
+    timeoutMs: PROVIDER_TIMEOUT_MS,
+  });
+}
+
 export async function anthropicChat(cfg: ProviderConfig, req: ChatRequest): Promise<ChatResponse> {
   const base = (cfg.baseUrl || ANTHROPIC_API_BASE).replace(/\/+$/, "");
   const body = openAIToAnthropic(req);
-  const resp = await fetch(`${base}/v1/messages`, {
+  const resp = await outboundFetch(`${base}/v1/messages`, {
     method: "POST",
     headers: makeHeaders(cfg),
     body: JSON.stringify(body),
@@ -113,11 +140,11 @@ export async function anthropicChat(cfg: ProviderConfig, req: ChatRequest): Prom
 export async function anthropicChatStream(cfg: ProviderConfig, req: ChatRequest): Promise<AsyncIterable<ChatChunk>> {
   const base = (cfg.baseUrl || ANTHROPIC_API_BASE).replace(/\/+$/, "");
   const body = openAIToAnthropic({ ...req, stream: true });
-  const resp = await fetch(`${base}/v1/messages`, {
+  const resp = await outboundFetch(`${base}/v1/messages`, {
     method: "POST",
     headers: makeHeaders(cfg),
     body: JSON.stringify(body),
-  });
+  }, true);
   if (!resp.ok || !resp.body) {
     const text = await resp.text().catch(() => "");
     throw new Error(`anthropic HTTP ${resp.status}: ${text.slice(0, 500)}`);

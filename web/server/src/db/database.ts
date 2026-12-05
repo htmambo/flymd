@@ -43,6 +43,23 @@ type DbSetting = {
   updated_by: string | null;
 };
 
+// ============================================================
+// api_call_logs 保留策略
+//
+// 该表此前**全库无任何清理路径**,长跑服务下会无限增长,
+// 同时 aiUsageSummary 的聚合查询随表增长线性变慢。
+//
+// 保留口径(定稿):
+//  - 时间:30 天
+//  - 行数:最多 100,000 行(超出按 created_at 升序删除最旧)
+//  - 触发:写入时每 200 次修剪一次 + app.ts 每日定时清理
+// ============================================================
+export const API_CALL_LOG_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+export const API_CALL_LOG_MAX_ROWS = 100_000;
+export const API_CALL_LOG_PRUNE_EVERY = 200;
+/** 每日定时清理周期(ms) */
+export const API_CALL_LOG_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
 export class DatabaseClient {
   readonly db: Database.Database;
 
@@ -446,6 +463,45 @@ export class DatabaseClient {
   // api_call_logs CRUD(Iter 3: 用量日志)
   // ============================================================
 
+  /** 写入计数器:每 N 次写入触发一次修剪(避免每行都查全表) */
+  private apiCallLogWriteCount = 0;
+
+  /**
+   * 修剪 api_call_logs:按保留期 + 行数上限。
+   *
+   * - 超过 maxAgeSeconds 的行删除(created_at 早于 now-maxAgeSeconds)
+   * - 剩余行数超过 maxRows 时,按 created_at 升序删除最旧的
+   *
+   * 返回被删除的行数。
+   */
+  pruneApiCallLogs(maxRows: number, maxAgeSeconds: number): number {
+    const max = Math.max(1, Math.floor(maxRows));
+    const maxAge = Math.max(0, Math.floor(maxAgeSeconds));
+    const cutoff = Math.floor(Date.now() / 1000) - maxAge;
+    let removed = 0;
+
+    // 1) 先删过期的
+    const ageInfo = this.db
+      .prepare("DELETE FROM api_call_logs WHERE created_at < ?")
+      .run(cutoff);
+    removed += ageInfo.changes;
+
+    // 2) 再按行数上限删最旧的
+    const count = (this.db.prepare("SELECT COUNT(*) AS c FROM api_call_logs").get() as { c: number }).c;
+    if (count > max) {
+      const excess = count - max;
+      const info = this.db
+        .prepare(
+          `DELETE FROM api_call_logs WHERE id IN (
+             SELECT id FROM api_call_logs ORDER BY created_at ASC, id ASC LIMIT ?
+           )`,
+        )
+        .run(excess);
+      removed += info.changes;
+    }
+    return removed;
+  }
+
   logApiCall(entry: {
     userId: string | null;
     provider: string;
@@ -485,6 +541,18 @@ export class DatabaseClient {
           entry.requestId || null,
           Math.floor(Date.now() / 1000),
         );
+
+      // 保留策略:每 N 次写入触发一次修剪(长跑服务下表不会无限增长)
+      this.apiCallLogWriteCount++;
+      if (this.apiCallLogWriteCount >= API_CALL_LOG_PRUNE_EVERY) {
+        this.apiCallLogWriteCount = 0;
+        try {
+          this.pruneApiCallLogs(API_CALL_LOG_MAX_ROWS, API_CALL_LOG_MAX_AGE_SECONDS);
+        } catch (e) {
+          // 修剪失败不影响主流程
+          console.error("[logApiCall] prune failed:", e);
+        }
+      }
     } catch (e) {
       // 日志失败不抛
       console.error("[logApiCall] failed:", e);

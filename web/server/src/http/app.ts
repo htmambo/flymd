@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fs from "node:fs";
 import path from "node:path";
 import { env } from "../config/env.js";
-import { DatabaseClient } from "../db/database.js";
+import { DatabaseClient, API_CALL_LOG_MAX_ROWS, API_CALL_LOG_MAX_AGE_SECONDS, API_CALL_LOG_PRUNE_INTERVAL_MS } from "../db/database.js";
 import { AuthService } from "../services/auth.js";
 import { SettingsService } from "../services/settings.js";
 import { UsageService } from "../services/ai/usage.js";
@@ -183,6 +183,7 @@ export async function createApp(): Promise<FastifyInstance> {
   //
   // - sessions 之前只在被访问时惰性删除,长期不登录的会话会一直留在库里
   // - AI 响应缓存之前没有周期清理
+  // - api_call_logs 之前**全库无任何清理路径**,长跑服务下无限增长
   // 所有定时器都 .unref(),不阻止进程退出;app.close() 时统一清理。
   // ============================================================
   const timers: Array<ReturnType<typeof setInterval>> = [];
@@ -205,6 +206,20 @@ export async function createApp(): Promise<FastifyInstance> {
         app.log.warn({ err: e }, "AI 缓存清理失败");
       }
     }, env.cachePurgeIntervalMs).unref?.() as unknown as ReturnType<typeof setInterval>,
+  );
+  // 用量日志保留策略:每日清理(30 天 / 最多 100,000 行)
+  timers.push(
+    setInterval(() => {
+      try {
+        const n = database.pruneApiCallLogs(
+          API_CALL_LOG_MAX_ROWS,
+          API_CALL_LOG_MAX_AGE_SECONDS,
+        );
+        if (n > 0) app.log.info(`API 用量日志清理:${n} 条`);
+      } catch (e) {
+        app.log.warn({ err: e }, "API 用量日志清理失败");
+      }
+    }, API_CALL_LOG_PRUNE_INTERVAL_MS).unref?.() as unknown as ReturnType<typeof setInterval>,
   );
 
   // 关闭时:停定时器 + 停 notify 定时器 + 关数据库

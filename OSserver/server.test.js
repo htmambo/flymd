@@ -23,7 +23,9 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const WebSocket = require('ws')
-const { main } = require('./server.js')
+// 保留整个模块对象：除 main 外还需要 hashPassword / verifyPassword / __rooms 等可观测接口
+const serverModule = require('./server.js')
+const { main } = serverModule
 
 const HOST = '127.0.0.1'
 
@@ -492,4 +494,213 @@ test('未认证连接：同一来源 IP 的并发未认证连接数超限时直�
 
   assert.equal(opened.length, 3, '最多允许 3 条并发未认证连接，实际: ' + opened.length)
   assert.ok(closed.length >= 3, '超出上限的连接应被断开，实际关闭: ' + closed.length)
+})
+
+// —— 口令 KDF（scrypt）与广播背压 ————————————————————————————————————
+
+test('口令哈希：scrypt 格式，同口令不同房间的盐与哈希都不同', async (t) => {
+  const { port } = await startServer(t)
+  const roomA = 'kdf-a-' + Date.now()
+  const roomB = 'kdf-b-' + Date.now()
+  const password = 'same-password'
+
+  // 两个房间用同一个口令
+  for (const room of [roomA, roomB]) {
+    const ws = openWs(wsUrl(port, room))
+    t.after(() => { try { ws.terminate() } catch {} })
+    await waitOpen(ws)
+    ws.send(auth(room, password))
+    assert.equal((await nextMessage(ws)).type, 'auth_ok')
+  }
+
+  // 从服务端房间表取回两间房的盐与哈希（哈希里已内嵌盐，可直接解出比对）
+  const rooms = serverModule.__rooms
+  const a = rooms.get(roomA)
+  const b = rooms.get(roomB)
+  assert.ok(a && b, '两个房间都应存在')
+
+  assert.match(a.passwordHash, /^scrypt\$/, '哈希应为 scrypt$ 前缀格式')
+  assert.match(b.passwordHash, /^scrypt\$/, '哈希应为 scrypt$ 前缀格式')
+
+  // 盐必须逐房间独立
+  assert.notDeepEqual(a.passwordSalt, b.passwordSalt, '不同房间的盐不应相同')
+  assert.equal(a.passwordSalt.length, 16, '盐应为 16 字节')
+  assert.equal(b.passwordSalt.length, 16, '盐应为 16 字节')
+
+  // 同一口令在不同房间产生不同哈希（否则可跨房间做彩虹表关联）
+  assert.notEqual(a.passwordHash, b.passwordHash, '不同房间的哈希不应相同')
+
+  // 哈希串内嵌的盐必须与房间状态里存的盐一致
+  const saltFromHash = Buffer.from(a.passwordHash.split('$')[1], 'base64')
+  assert.deepEqual(saltFromHash, a.passwordSalt, '哈希内嵌盐应与房间状态的盐一致')
+})
+
+test('口令哈希：旧格式（无 scrypt$ 前缀）的凭据仍可验证，错误口令被拒', async (t) => {
+  const { port } = await startServer(t)
+  const room = 'legacy-' + Date.now()
+  const password = 'legacy-password'
+
+  // 旧实现产出的是纯 64 位 hex（无 scrypt$ 前缀），且口令哈希只在内存里。
+  // 这里模拟「同一进程运行期内仍存活的旧房间」：直接把旧格式哈希塞进房间表。
+  const legacyHash = serverModule.legacyHashPassword(password)
+  assert.equal(legacyHash.length, 64, '旧格式哈希应为 64 位 hex')
+  assert.ok(!legacyHash.startsWith('scrypt$'), '旧格式哈希不应带 scrypt$ 前缀')
+
+  const state = {
+    passwordHash: legacyHash,
+    content: '',
+    clients: new Set(),
+    meta: new Map(),
+    locks: new Map(),
+    emptySince: 0,
+    updateWindowStart: Date.now(),
+    updateCountInWindow: 0
+  }
+  serverModule.__rooms.set(room, state)
+  t.after(() => { serverModule.__rooms.delete(room) })
+
+  // 旧口令仍能通过验证
+  const ok = openWs(wsUrl(port, room))
+  t.after(() => { try { ok.terminate() } catch {} })
+  await waitOpen(ok)
+  ok.send(auth(room, password))
+  assert.equal((await nextMessage(ok)).type, 'auth_ok', '旧格式口令应仍能登录')
+
+  // 错误口令仍被拒
+  const bad = openWs(wsUrl(port, room))
+  t.after(() => { try { bad.terminate() } catch {} })
+  await waitOpen(bad)
+  bad.send(auth(room, 'wrong-password'))
+  const msg = await nextMessage(bad)
+  assert.equal(msg.type, 'error')
+  assert.equal(msg.code, 'bad_password')
+})
+
+test('口令哈希：scrypt 口令可验证，错误口令被拒', async (t) => {
+  const { port } = await startServer(t)
+  const room = 'scrypt-' + Date.now()
+  const password = 'scrypt-password'
+
+  const ws = openWs(wsUrl(port, room))
+  t.after(() => { try { ws.terminate() } catch {} })
+  await waitOpen(ws)
+  ws.send(auth(room, password))
+  assert.equal((await nextMessage(ws)).type, 'auth_ok')
+
+  // 房间状态里存的是 scrypt$ 格式，且可独立校验通过
+  const stored = serverModule.__rooms.get(room).passwordHash
+  assert.match(stored, /^scrypt\$/)
+  assert.equal(await serverModule.verifyPassword(password, stored), true, '正确口令应校验通过')
+  assert.equal(await serverModule.verifyPassword('wrong', stored), false, '错误口令应校验失败')
+
+  // 错误口令连接被拒
+  const bad = openWs(wsUrl(port, room))
+  t.after(() => { try { bad.terminate() } catch {} })
+  await waitOpen(bad)
+  bad.send(auth(room, 'wrong-password'))
+  const msg = await nextMessage(bad)
+  assert.equal(msg.type, 'error')
+  assert.equal(msg.code, 'bad_password')
+})
+
+test('口令哈希：并发加入同一新房间的客户端共享同一房间状态', async (t) => {
+  // scrypt 是异步 KDF：口令校验期间会 await，若「查房间→建房间」不加锁，
+  // 并发连接会各自建一份房间状态，后到的覆盖先到的，先到的客户端被孤立。
+  const { port } = await startServer(t)
+  const room = 'concurrent-' + Date.now()
+
+  const join = (password) => new Promise((resolve, reject) => {
+    const ws = openWs(wsUrl(port, room))
+    const timer = setTimeout(() => reject(new Error('join timeout')), 5000)
+    ws.on('message', (d) => {
+      const m = JSON.parse(d.toString())
+      if (m.type === 'auth_ok') {
+        clearTimeout(timer)
+        resolve(ws)
+      }
+    })
+    ws.on('open', () => ws.send(auth(room, password)))
+    t.after(() => { try { ws.terminate() } catch {} })
+  })
+
+  const [a, b] = await Promise.all([join('pw'), join('pw')])
+  assert.ok(a && b)
+
+  const state = serverModule.__rooms.get(room)
+  assert.ok(state, '房间应存在')
+  assert.equal(state.clients.size, 2, '两个客户端应在同一房间状态里，实际: ' + state.clients.size)
+  assert.equal(state.meta.size, 2, '两个客户端都应登记了 meta')
+
+  // 内容必须互通（若状态分裂，B 收不到 A 的 update）
+  const received = new Promise((resolve) => {
+    b.on('message', (d) => {
+      const m = JSON.parse(d.toString())
+      if (m.type === 'update') resolve(m.content)
+    })
+  })
+  a.send(JSON.stringify({ type: 'update', content: 'SHARED' }))
+  const content = await Promise.race([
+    received,
+    sleep(2000).then(() => 'TIMEOUT')
+  ])
+  assert.equal(content, 'SHARED', '并发加入的客户端之间内容应互通')
+})
+
+test('广播背压：bufferedAmount 超过 4MB 的慢消费者被断开（1013 slow consumer）', async () => {
+  const room = 'slow-' + Date.now()
+  const { MAX_CLIENT_BUFFERED_BYTES, SLOW_CONSUMER_CLOSE_CODE } = serverModule.__constants
+  assert.equal(MAX_CLIENT_BUFFERED_BYTES, 4 * 1024 * 1024, '阈值应为 4MB')
+  assert.equal(SLOW_CONSUMER_CLOSE_CODE, 1013, '断开码应为 1013')
+
+  const before = serverModule.getSlowConsumerDisconnects()
+
+  // 假客户端：bufferedAmount 超过阈值，send/close 都被 stub 掉
+  const closed = []
+  let sendCalls = 0
+  const slowClient = {
+    readyState: 1, // WebSocket.OPEN
+    get bufferedAmount() { return MAX_CLIENT_BUFFERED_BYTES + 1 },
+    send() { sendCalls++ },
+    close(code, reason) { closed.push({ code, reason }) }
+  }
+  // 正常客户端：bufferedAmount 为 0，不应被断开
+  const normalClosed = []
+  const normalClient = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send() { sendCalls++ },
+    close(code, reason) { normalClosed.push({ code, reason }) }
+  }
+
+  const state = {
+    passwordHash: '',
+    content: '',
+    clients: new Set([slowClient, normalClient]),
+    meta: new Map(),
+    locks: new Map(),
+    emptySince: 0,
+    updateWindowStart: Date.now(),
+    updateCountInWindow: 0
+  }
+  serverModule.__rooms.set(room, state)
+  try {
+    serverModule.__broadcastToRoom(room, { type: 'update', content: 'x' })
+  } finally {
+    serverModule.__rooms.delete(room)
+  }
+
+  // 慢消费者被断开，close code 1013，reason 形如 "slow consumer"
+  assert.equal(closed.length, 1, '慢消费者应被断开一次，实际: ' + closed.length)
+  assert.equal(closed[0].code, 1013, '断开码应为 1013')
+  assert.equal(closed[0].reason, 'slow consumer')
+
+  // 正常客户端不受影响
+  assert.equal(normalClosed.length, 0, '正常客户端不应被断开')
+
+  // 计数器递增
+  assert.equal(
+    serverModule.getSlowConsumerDisconnects(),
+    before + 1,
+    'slowConsumerDisconnects 计数器应递增'
+  )
 })
