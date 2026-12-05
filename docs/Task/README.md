@@ -53,6 +53,17 @@ docs/Task/
 
 ### Archive (新增 2026-06-26)
 
+- ✅ [2026-12-05-security-performance-remediation.md](Archive/2026-12/2026-12-05-security-performance-remediation.md) — 安全与性能整改**实施**（2026-12-06，计划经外审 7 轮至 APPROVED 后全自动落地，完成 2026-12-06）
+  - **来源**：`docs/Analysis/ARCHITECTURE_SECURITY_PERFORMANCE_AUDIT_2026-12.md`（2026-12-05 全仓审计）的闭环对照表见该报告附录
+  - **三条 P0 已复现并修复，PoC 复跑全部由 TRIGGERED 转为 BLOCKED**：① Git `core.attributesFile` filter 旁路 → `-c core.attributesFile=` 中和 + 该来源的 filter 名一并收集 + 删除并行的 `GitHardening::apply()` 命令构造路径；② MCP 排除目录被库内符号链接绕过（可读 `.git/config`、可写入 `.git/`）→ 改按 canonical 相对路径判定；③ `FLYMD_STRICT_FS_SCOPE` 默认宽松 → 默认严格 + 敏感目录清单（单段 9 项 / 多段 2 项）+ 恢复时逐条复检，防止旧宽松模式下持久化的目录在升级后复活该 P0
+  - **P1**：预览消毒禁 `<style>` 元素（文档级 CSS 注入面）；插件安装强制钉死摘要（兜底条目补摘要、手填远端 URL 需 `#sha256=`，本地安装豁免）；web 生产依赖公告 **15 → 3**（critical 清零）；CI 补齐 src-tauri / web-server / OSserver 三套测试 + 依赖审计 + 新增 Windows 路径语义 job，32 处 Actions 钉 commit SHA，修正 Android 发布条件与权限
+  - **性能**：性能断言从宽达 60s 的"永远绿"改为基线×3（基线入库 `src/perf/baseline.json`），劣化后四条门禁全红；新增 `docs/perf/benchmark-protocol.md` 定义 GUI 基准协议
+  - **P2**：AI provider 与通知出站统一走 `safeFetch`（IP 锁定 + 逐跳复验）；AI 缓存键补全影响输出的参数；`api_call_logs` 增加 30 天/10 万行保留；协作口令改 scrypt + per-room 盐，广播加 4MB 背压（1013 断开）
+  - **顺带修掉 5 个既有缺陷**：`safeFetch` 的 `lookup all:true` 返回单对象（Node 要求数组，真实域名必崩）、204 空响应 `new Response(body)` 抛错、provider 默认 60s 空闲超时会误杀慢补全、异步 KDF 破坏房间创建原子性（并发加入同一新房间互相覆盖）、`@milkdown/plugin-math` 上游停更导致的重复 katex 依赖
+  - **全量验证**：前端 **126 文件 / 1438 用例**、web/server **24 文件 / 246 用例**、src-tauri **121**、mcp-server **120**、OSserver **16** —— 合计 **1941 例全绿**（基线 1854）；桌面端与 Web 构建通过；两个门禁脚本 OK
+  - **检查点**：`409b2c3`（A 批）、`6f34dfc`（B/C 批）、`2770795`（C3-C5 批），均为本地提交，**未 push**
+  - **有意未落地**：插件市场索引签名（PKI）、插件进程级隔离、`@fastify/static@8`→11.x 破坏性升级（剩 3 条 high）、`source-map-js` 1.2.1（构建期传递依赖）、`openai.ts` SDK 重定向逐跳复验、MCP/provider 的 TOCTOU、Windows/macOS 折叠分支真机验证、GUI 基线数据采集、main.ts 拆分与 any 清理、新 lint/coverage 工具链
+
 - ✅ [2026-12-05-security-performance-hardening.md](Archive/2026-12/2026-12-05-security-performance-hardening.md) — 安全与性能整改落地（2026-12-05 全仓审计后的 7 个批次，阻断 5 条提权链）
   - **威胁模型先行**：按「插件源被投毒 / 恶意共享库 / 恶意插件 / 渲染层被内容攻破 / 恶意协作客户端 / 本地恶意软件」六类对手建模，每条修复项声明所针对的对手
   - **阻断的提权链**：① 插件更新绕过钉死摘要 → 更新必须带摘要、缺失即拒、激活期复验落盘代码、市场索引 33 条全部钉摘要；② 删除命令可信根由调用方自供 → 可信根改由服务端维护（canonicalize + 组件级匹配）；③ 库目录 git 配置 RCE → `-c` 覆盖 + 空 config + **filter 四键中和（clean/smudge/process/required）** + plumbing 暂存；④ PicList SSRF + 任意文件外传；⑤ Tauri 能力面全盘通配 → 静态 `"**"` 全撤，库根改由原生对话框 + 运行时 `allow_directory` 授予
