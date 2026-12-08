@@ -3,6 +3,7 @@
 import { mkdir, rename, readFile, writeFile, remove, stat } from '@tauri-apps/plugin-fs'
 import { invoke } from '@tauri-apps/api/core'
 import { assertSafeEntryName } from './pathSafety'
+import { isPathInside } from './pathCompare'
 
 /** openFileWatcher 用的 file snapshot,跨 plugin-fs scope 兼容 */
 export type FileSnapshot = {
@@ -10,21 +11,14 @@ export type FileSnapshot = {
   size: number
 }
 
-// 统一路径分隔符（在当前平台风格下清洗多余分隔符）
+// 将路径分隔符统一为正斜杠，供比较和前缀判断使用
 export function normSep(p: string): string {
-  return p.replace(/[\\/]+/g, p.includes('\\') ? '\\' : '/')
+  return p.replace(/[\\/]+/g, '/')
 }
 
 // 判断 p 是否位于 root 之内（大小写不敏感，按规范化路径前缀判断）
 export function isInside(root: string, p: string): boolean {
-  try {
-    const r = normSep(root).toLowerCase()
-    const q = normSep(p).toLowerCase()
-    const base = r.endsWith('/') || r.endsWith('\\') ? r : r + (r.includes('\\') ? '\\' : '/')
-    return q.startsWith(base)
-  } catch {
-    return false
-  }
+  return isPathInside(root, p)
 }
 
 // 确保目录存在（递归创建）

@@ -242,6 +242,12 @@ backward-compatible increment).
 - License declaration aligned to the full GPL-3.0 text (fixing the `NC` custom identifier in `package.json`, which contradicted the README's own "including commercial use" statement; GitHub now detects it correctly)
 - Repository moved to `htmambo/flymd` as the release trunk
 
+## Update v1.4.5 (merged from upstream flyhunterl/flymd)
+- Fixed: Typing a character that matches the character to the right of the caret no longer drops the newly typed character in source mode.
+- Fixed: Windows paths now match saved library roots consistently; large file trees limit recursive probes and ignore watcher events from excluded cache folders.
+- Fixed: Linux X11 startup crash (initialize X11 multithreading) and added an AppImage startup smoke test.
+- Note: Outline heading navigation and WYSIWYG table row/column insertion already exist in this repo's v2.x (`src/modes/outline.ts`, `src/wysiwyg/v2/tableOps.ts`); the upstream variants were not re-introduced.
+
 ## Update v1.4.4
 - Added: Theme Settings now includes a “Default outline tab” toggle; when enabled, the left library panel opens the Outline tab by default instead of the Files tab
 - Added: Theme Settings now includes a “Disable update checks” toggle; when enabled, both startup background checks and the manual update button stop checking for new versions
