@@ -3,7 +3,7 @@
 
 import { history } from '@milkdown/plugin-history'
 import { logDebug } from '../../core/logger'
-import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs } from '../../core/mermaid'
+import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs, getCachedMermaidSvg, cacheMermaidSvg } from '../../core/mermaid'
 import { buildSanitizedMermaidSvg } from '../../core/mermaidSanitize'
 import { sanitizePreviewWith } from '../../core/sanitize'
 import { isCodeContentClipped } from '../../ui/codeExpandClip'
@@ -1848,7 +1848,6 @@ let _renderThrottleTimer: number | null = null
 const _renderedMermaid = new WeakMap<HTMLElement, string>()
 
 function scheduleMermaidRender() {
-  console.log('[DEBUG] scheduleMermaidRender 被调用')
   try { if (_renderThrottleTimer != null) { clearTimeout(_renderThrottleTimer); _renderThrottleTimer = null } } catch {}
   // 使用节流：300ms 内多次调用只执行一次
   _renderThrottleTimer = window.setTimeout(() => { try { renderMermaidNow() } catch {} }, 300)
@@ -2306,7 +2305,12 @@ async function renderMermaidInto(el: HTMLDivElement, code: string) {
       })
     } catch {}
     const id = 'mmd-' + Math.random().toString(36).slice(2)
-    const { svg } = await mermaid.render(id, code || '')
+    // perf: 命中全局 SVG 缓存时跳过 mermaid.render（主题切换时缓存已由 main.ts 失效）
+    const _cachedSvgW = getCachedMermaidSvg(code || '', id)
+    const { svg } = _cachedSvgW ? { svg: _cachedSvgW } : await mermaid.render(id, code || '')
+    if (!_cachedSvgW && svg && svg.trim() && svg.includes('<svg')) {
+      cacheMermaidSvg(code || '', svg, id)
+    }
     // 包装为带工具条的容器
     el.innerHTML = ''
     // 安全整改 F-1.3：与阅读模式 / 所见模式插件共用同一个消毒 helper，
@@ -3663,10 +3667,8 @@ async function enterHtmlSourceEdit(el: HTMLElement, kind: 'table' | 'block') {
 }
 
 function renderMermaidNow() {
-  console.log('[DEBUG] renderMermaidNow 被调用')
   const host = getHost()
   const ov = ensureOverlayHost()
-  console.log('[DEBUG] host:', host, 'ov:', ov)
   if (!host || !ov) return
 
   const hostRc = (_root as HTMLElement).getBoundingClientRect()
@@ -3674,14 +3676,12 @@ function renderMermaidNow() {
   // 方案：使用覆盖层 + 给 pre 设置 min-height
   try {
     const allPres = Array.from(host.querySelectorAll('pre')) as HTMLElement[]
-    console.log('[DEBUG] 找到的所有 pre 元素数量:', allPres.length)
 
     const pres: HTMLElement[] = allPres.filter(pre => {
       const langFromAttr = (pre.getAttribute('data-language') || '').toLowerCase()
       return langFromAttr === 'mermaid'
     })
 
-    console.log('[DEBUG] 过滤后的 mermaid 代码块数量:', pres.length)
 
     for (const pre of pres) {
       try {
@@ -3700,7 +3700,6 @@ function renderMermaidNow() {
         // 检查是否已经渲染过
         const cached = _renderedMermaid.get(pre)
         if (cached === code) {
-          console.log('[DEBUG] 代码未变化，跳过渲染')
           // 更新覆盖层位置
           const exist = ov.querySelector(`.ov-mermaid[data-mermaid-id="${mermaidId}"]`) as HTMLDivElement | null
           if (exist) {
@@ -3714,7 +3713,6 @@ function renderMermaidNow() {
         }
 
         _renderedMermaid.set(pre, code)
-        console.log('[DEBUG] 开始渲染 mermaid，id:', mermaidId)
 
         const rc = pre.getBoundingClientRect()
         const codeRc = codeEl.getBoundingClientRect()
@@ -3756,20 +3754,16 @@ function renderMermaidNow() {
 
             // 关键：设置 pre 的 min-height，使用 !important 防止被覆盖
             pre.style.setProperty('min-height', (renderedHeight + 32) + 'px', 'important')
-            console.log('[DEBUG] 设置 pre min-height:', renderedHeight + 32, 'px')
 
             requestAnimationFrame(() => { inner.style.opacity = '1' })
           } catch (e) {
-            console.error('[DEBUG] 渲染失败:', e)
           }
         })()
 
       } catch (e) {
-        console.error('[DEBUG] 处理 pre 失败:', e)
       }
     }
   } catch (e) {
-    console.error('[DEBUG] renderMermaidNow 失败:', e)
   }
 }
 

@@ -51,6 +51,8 @@ docs/Task/
   - **Task A ✅**（wysiwyg/v2 11 → 0；顺带修 1 处真实 bug：`docChanged → updated`）
   - **Task A.1 ⏳**（剩余 116 处 TS 错误，5 个 Batch）
 
+- ✅ [2026-12-08-perf-security-optimization.md](Archive/2026-12/2026-12-08-perf-security-optimization.md) — WYSIWYG Mermaid SVG 缓存接入 + Rust unwrap 修复 + DEBUG 日志清理（2026-12-08，typecheck ✓, 1438 tests ✓, build ✓）
+
 ### Archive (新增 2026-06-26)
 
 - ✅ [2026-12-05-security-performance-remediation.md](Archive/2026-12/2026-12-05-security-performance-remediation.md) — 安全与性能整改**实施**（2026-12-06，计划经外审 7 轮至 APPROVED 后全自动落地，完成 2026-12-06）

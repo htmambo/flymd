@@ -6,7 +6,7 @@ import type { Node } from '@milkdown/prose/model'
 import type { EditorView, NodeView } from '@milkdown/prose/view'
 import { HighlightCodeBlockNodeView } from './highlight'
 import { attachOverlayError } from '../overlayError'
-import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs } from '../../../core/mermaid'
+import { postAttachMermaidSvgAdjust, scrubInvalidSvgSizeAttrs, getCachedMermaidSvg, cacheMermaidSvg } from '../../../core/mermaid'
 import { buildSanitizedMermaidSvg } from '../../../core/mermaidSanitize'
 
 // 检测当前是否为夜间模式
@@ -66,7 +66,12 @@ async function renderMermaid(container: HTMLElement, code: string) {
     } catch {}
 
     const id = 'mmd-' + Math.random().toString(36).slice(2)
-    const { svg } = await mermaid.render(id, code || '')
+    // perf: 命中全局 SVG 缓存时跳过 mermaid.render（主题切换时缓存已由 main.ts 失效）
+    const cachedSvg = getCachedMermaidSvg(code || '', id)
+    const { svg } = cachedSvg ? { svg: cachedSvg } : await mermaid.render(id, code || '')
+    if (!cachedSvg && svg && svg.trim() && svg.includes('<svg')) {
+      cacheMermaidSvg(code || '', svg, id)
+    }
 
     // 如果 mermaid 返回空 SVG，给出友好提示而不是空白
     if (!svg || !svg.trim()) {

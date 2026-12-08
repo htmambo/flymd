@@ -915,7 +915,7 @@ async fn presign_put(req: PresignReq) -> Result<PresignResp, String> {
 
   // 派生签名密钥
   type HmacSha256 = Hmac<Sha256>;
-  fn hmac(key: &[u8], data: &str) -> Vec<u8> { let mut mac = HmacSha256::new_from_slice(key).unwrap(); mac.update(data.as_bytes()); mac.finalize().into_bytes().to_vec() }
+  fn hmac(key: &[u8], data: &str) -> Vec<u8> { let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any key length; new_from_slice 对 HMAC 不会返回 Err"); mac.update(data.as_bytes()); mac.finalize().into_bytes().to_vec() }
   let k_date = hmac(format!("AWS4{}", req.secret_access_key).as_bytes(), &date_stamp);
   let k_region = hmac(&k_date, &region_str);
   let k_service = hmac(&k_region, service);
@@ -2035,7 +2035,7 @@ async fn ai_novel_api(
   if res.is_none() {
     let backoffs = [250u64, 800u64, 1500u64];
     for ms in backoffs {
-      let le = last_err.as_ref().unwrap();
+      let le = match last_err.as_ref() { Some(e) => e, None => return Err("send error: no response and no recorded error".into()) };
       if !is_retryable_send_error(le) {
         return Err(format!("send error: {le:?}"));
       }
@@ -4304,7 +4304,11 @@ async fn git_commit_snapshot(
     let target: Option<std::path::PathBuf> = if scope_all {
       None
     } else {
-      let fp = file_path.as_ref().unwrap();
+      // scope_all=false 蕴含 file_path.is_some()（上方定义），用显式分支替代 unwrap
+      // 把不变量违反变成结构化错误而不是 panic。
+      let Some(fp) = file_path.as_ref() else {
+        return Err("internal: scope_all=false 但 file_path 为空".into());
+      };
       let file = PathBuf::from(fp);
       let abs = if file.is_absolute() { file } else { root_canon.join(file) };
       Some(abs)
