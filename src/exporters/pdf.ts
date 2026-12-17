@@ -1,9 +1,10 @@
 // src/exporters/pdf.ts
 // 使用 html2canvas + jsPDF 将指定 DOM 元素导出为 PDF 字节
 
-import { resolveLocalImageAbsPathFromSrc } from '../utils/localImageSrcResolve'
+import { resolveLibraryRootImageAbsPath, resolveLocalImageAbsPathFromSrc } from '../utils/localImageSrcResolve'
 import { guessSyncedDocImageAbsPath } from '../utils/localImagePath'
 import { releaseClonedContentVisibility } from '../core/contentVisibility'
+import { getLibraryScope } from '../core/libraryConfig'
 
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -221,10 +222,10 @@ async function inlineImagesForPdf(root: ParentNode, opt?: {
     const attrSrc = String(img.getAttribute('src') || '').trim()
     const currentSrc = String((img as any).currentSrc || '').trim()
     const src = dataAbs || dataRaw || attrSrc || currentSrc || String((img as any).src || '').trim()
-    return { img, src, attrSrc, dataAbs }
+    return { img, src, attrSrc, dataAbs, dataRaw }
   }).filter(({ src }) => !!src && !/^data:image\//i.test(src))
 
-  await runWithConcurrency(targets, 4, async ({ img, src, attrSrc, dataAbs }) => {
+  await runWithConcurrency(targets, 4, async ({ img, src, attrSrc, dataAbs, dataRaw }) => {
     const key = dataAbs ? `local:${dataAbs}` : src
     const cached = cache.get(key)
     if (cached != null) {
@@ -243,6 +244,10 @@ async function inlineImagesForPdf(root: ParentNode, opt?: {
       const localAbs = dataAbs || resolveLocalImageAbsPathFromSrc(src, sourceFilePath) || resolveLocalImageAbsPathFromSrc(attrSrc, sourceFilePath)
       if (localAbs) {
         u = await readLocalAsObjectUrl(localAbs, localTimeoutMs)
+        if (!u && sourceFilePath) {
+          const libraryAbs = resolveLibraryRootImageAbsPath(dataRaw || attrSrc || src, sourceFilePath, getLibraryScope().root)
+          if (libraryAbs && libraryAbs !== localAbs) u = await readLocalAsObjectUrl(libraryAbs, localTimeoutMs)
+        }
         if (!u && sourceFilePath) {
           const remapped = guessSyncedDocImageAbsPath(sourceFilePath, localAbs)
           if (remapped && remapped !== localAbs) u = await readLocalAsObjectUrl(remapped, localTimeoutMs)

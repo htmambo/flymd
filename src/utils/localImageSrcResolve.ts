@@ -105,6 +105,16 @@ function normalizeForCompare(p: string): string {
   return normalizeForResolve(String(p || '')).replace(/\/+$/, '')
 }
 
+function isSameOrDescendantPath(root: string, path: string): boolean {
+  const rootNorm = resolveDots(normalizeForCompare(root))
+  const pathNorm = resolveDots(normalizeForCompare(path))
+  if (!rootNorm || !pathNorm) return false
+  const winLike = /^[a-zA-Z]:/.test(rootNorm) || rootNorm.startsWith('//')
+  const r = winLike ? rootNorm.toLowerCase() : rootNorm
+  const p = winLike ? pathNorm.toLowerCase() : pathNorm
+  return p === r || p.startsWith(r.replace(/\/+$/, '') + '/')
+}
+
 function encodePathSegments(p: string): string {
   try {
     const s = String(p || '').replace(/\\/g, '/')
@@ -144,6 +154,31 @@ export function toDocRelativeImagePathIfInImages(absPath: string, currentFilePat
     const tail = absNorm.slice(prefix.length)
     if (!tail) return null
     return 'images/' + encodePathSegments(tail)
+  } catch {
+    return null
+  }
+}
+
+// 将 Obsidian 风格的 media/a.png 或 /media/a.png 解析为当前库根下的绝对路径。
+// 仅处理当前文档位于库内的情况；调用方应在原路径加载失败后重试。
+export function resolveLibraryRootImageAbsPath(
+  rawSrc: string,
+  currentFilePath?: string | null,
+  libraryRoot?: string | null,
+): string | null {
+  try {
+    const s = decodeMaybeOnce(stripMarkdownAngleBrackets(String(rawSrc || '').trim()))
+    const cur = String(currentFilePath || '').trim()
+    const root = String(libraryRoot || '').trim()
+    if (!s || !cur || !root || !isSameOrDescendantPath(root, cur)) return null
+    const normalized = normalizeForResolve(s)
+    const rootRelative = /^\/(?!\/)/.test(normalized)
+    if (!rootRelative) {
+      if (normalized.startsWith('/') || normalized.startsWith('./') || normalized.startsWith('../')) return null
+      if (looksLikeWindowsDrivePath(normalized) || looksLikeUrlSchemeButNotDriveLetter(normalized)) return null
+    }
+    const rel = resolveDots('/' + normalized.replace(/^\/+/, '')).replace(/^\/+/, '')
+    return rel ? resolveRelativePath(root, rel) : null
   } catch {
     return null
   }

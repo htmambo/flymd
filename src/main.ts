@@ -3152,7 +3152,7 @@ async function renderVirtualPreview(
             if (typeof enhance === 'function') enhance(root, _virtualPreview?.currentFootnoteRoot)
           } catch {}
           try { enhancePreviewLinks(root, { currentFilePath }) } catch {}
-          try { enhancePreviewImages(root, { currentFilePath, forPrint: false }) } catch {}
+          try { enhancePreviewImages(root, { currentFilePath, libraryRoot: getLibraryScope().root, forPrint: false }) } catch {}
         },
       })
     }
@@ -3435,6 +3435,7 @@ async function renderPreview(opts?: RenderPreviewOptions) {
   try {
     enhancePreviewImages(mdHost, {
       currentFilePath,
+      libraryRoot: getLibraryScope().root,
       forPrint: opts?.forPrint,
       onImageRendered: (el) => {
         // WYSIWYG: nudge caret after image render when editor has no scroll space

@@ -3,7 +3,7 @@
 // 覆盖：
 // - enhancePreviewLinks：页内锚点 / 本地文档链接去 target/rel；外链补 _blank + noopener noreferrer
 // - enhancePreviewImages：非打印补 loading=lazy；本地图片 → data-abs-path/data-raw-src →
-//   convertFileSrc 资产 URL；错误两级回退（同目录 images/ 重映射 → data: URL）
+//   convertFileSrc 资产 URL；错误回退（Obsidian 库根 → 同目录 images/ 重映射 → data: URL）
 // - mimeFromImagePath 扩展名映射
 //
 // @vitest-environment jsdom
@@ -141,6 +141,20 @@ describe('enhancePreviewImages', () => {
     img.dispatchEvent(new Event('error'))
     await vi.waitFor(() => expect(img.src.startsWith('data:')).toBe(true))
     expect(tauriStubs.readFile).toHaveBeenCalled()
+  })
+
+  it.each(['/media/pic.png', 'media/pic.png'])('Obsidian 库根图片加载失败后按库根重试：%s', async (src) => {
+    const root = el(`<img src="${src}">`)
+    const img = root.querySelector('img') as HTMLImageElement
+    const currentFilePath = '/vault/work/doc.md'
+    const expected = '/vault/media/pic.png'
+    tauriStubs.exists.mockImplementation(async (p: string) => p === expected)
+    enhancePreviewImages(root, { currentFilePath, libraryRoot: '/vault' })
+    img.dispatchEvent(new Event('error'))
+    await vi.waitFor(() => expect(img.getAttribute('data-abs-path')).toBe(expected))
+    expect(img.getAttribute('data-raw-src')).toBe(src)
+    expect(tauriStubs.convertFileSrc).toHaveBeenCalledWith(expected)
+    expect(img.src).toContain('asset://')
   })
 
   it('onImageRendered 回调：load 事件触发一次（jsdom 下 complete 恒 false，走监听路径）', async () => {

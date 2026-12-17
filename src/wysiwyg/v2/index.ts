@@ -33,7 +33,8 @@ import { getPasteUrlTitleFetchEnabled } from '../../core/pasteUrlTitle'
 import { getPasteRemoteImagesEnabled } from '../../core/pasteRemoteImages'
 import { hasDownloadableMarkdownImages } from '../../core/htmlPasteImages'
 import { guessSyncedDocImageAbsPath } from '../../utils/localImagePath'
-import { resolveLocalImageAbsPathFromSrc } from '../../utils/localImageSrcResolve'
+import { resolveLibraryRootImageAbsPath, resolveLocalImageAbsPathFromSrc } from '../../utils/localImageSrcResolve'
+import { getLibraryScope } from '../../core/libraryConfig'
 import { normalizeTabIndentText } from '../../utils/tabIndent'
 import { getSymbolAutoCompletionEnabled } from '../../core/symbolAutoCompletion'
 import { mermaidPlugin } from './plugins/mermaid'
@@ -473,7 +474,8 @@ function rewriteLocalImagesToAsset() {
     }
 
     const toDataUrl = async (
-      abs0: string
+      abs0: string,
+      rawSrc = abs0,
     ): Promise<{ dataUrl: string; absPath: string } | null> => {
       try {
         let abs = abs0
@@ -486,13 +488,24 @@ function rewriteLocalImagesToAsset() {
         if (!bytes) {
           const cur = await getCurrentFilePath()
           if (cur) {
-            const remapped = guessSyncedDocImageAbsPath(cur, abs0)
-            if (remapped && remapped !== abs0) {
+            const libraryAbs = resolveLibraryRootImageAbsPath(rawSrc, cur, getLibraryScope().root)
+            if (libraryAbs && libraryAbs !== abs0) {
               try {
-                bytes = (await readFile(remapped as any)) as any
-                abs = remapped
+                bytes = (await readFile(libraryAbs as any)) as any
+                abs = libraryAbs
               } catch {
                 bytes = null
+              }
+            }
+            if (!bytes) {
+              const remapped = guessSyncedDocImageAbsPath(cur, abs0)
+              if (remapped && remapped !== abs0) {
+                try {
+                  bytes = (await readFile(remapped as any)) as any
+                  abs = remapped
+                } catch {
+                  bytes = null
+                }
               }
             }
           }
@@ -549,7 +562,7 @@ function rewriteLocalImagesToAsset() {
           const cur = await getCurrentFilePath()
           const abs = resolveLocalImageAbsPathFromSrc(raw, cur)
           if (!abs) return
-          const r = await toDataUrl(abs)
+          const r = await toDataUrl(abs, raw)
           if (r?.dataUrl) {
             try { imgEl.setAttribute('data-abs-path', r.absPath) } catch {}
             if (imgEl.src !== r.dataUrl) imgEl.src = r.dataUrl

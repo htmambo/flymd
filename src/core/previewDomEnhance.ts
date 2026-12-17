@@ -3,7 +3,7 @@
 // 抽离自 main.ts renderPreview 尾部的两段 DOM 遍历：
 // - a[href]：页内锚点/本地文档链接去 target/rel，外链补 _blank + noopener noreferrer
 // - img[src]：非打印补 loading=lazy；本地图片 → 绝对路径 → convertFileSrc 资产 URL；
-//   失败回退链：同步设备路径重映射（WebDAV 场景）→ data: URL 兜底
+//   失败回退链：Obsidian 库根路径 → 同步设备路径重映射（WebDAV 场景）→ data: URL 兜底
 //
 // 路径谓词/锚点处理复用既有模块（utils/previewPath、utils/localImageSrcResolve、
 // utils/localImagePath、core/previewAnchor）；wysiwyg 光标 nudging 依赖大量 main.ts
@@ -13,7 +13,7 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import { exists, readFile } from '@tauri-apps/plugin-fs'
 import { resolvePreviewLocalDocPath } from '../utils/previewPath'
 import { isPreviewHashLink } from './previewAnchor'
-import { resolveLocalImageAbsPathFromSrc } from '../utils/localImageSrcResolve'
+import { resolveLibraryRootImageAbsPath, resolveLocalImageAbsPathFromSrc } from '../utils/localImageSrcResolve'
 import { guessSyncedDocImageAbsPath } from '../utils/localImagePath'
 
 export interface EnhanceLinksDeps {
@@ -60,6 +60,7 @@ export function mimeFromImagePath(path: string): string {
 
 export interface EnhanceImagesDeps {
   currentFilePath?: string | null
+  libraryRoot?: string | null
   /** 打印/导出预览不启用懒加载 */
   forPrint?: boolean
   /** 图片挂载/加载后的回调（main.ts 的 wysiwyg 光标 nudging 逻辑） */
@@ -70,11 +71,11 @@ export interface EnhanceImagesDeps {
  * 本地图片处理（原 renderPreview 尾部 img[src] 遍历，逐字搬移）：
  * 1. 非打印时补 loading=lazy（已有该属性则不动）
  * 2. src 能解析出本地绝对路径 → data-abs-path/data-raw-src → convertFileSrc 资产 URL
- * 3. 加载失败两级回退：先尝试映射到"当前文档同目录 images/"同名文件（WebDAV 同步后
- *    旧绝对路径失效的常见场景），仍失败读文件字节转 data: URL
+ * 3. 加载失败依次回退：Obsidian 库根路径、当前文档同目录 images/ 同名文件
+ *    （WebDAV 同步后旧绝对路径失效的常见场景）、文件字节转 data: URL
  */
 export function enhancePreviewImages(root: ParentNode, deps: EnhanceImagesDeps): void {
-  const { currentFilePath, forPrint } = deps
+  const { currentFilePath, libraryRoot, forPrint } = deps
   root.querySelectorAll('img[src]').forEach((img) => {
     try {
       const el = img as HTMLImageElement
@@ -106,11 +107,30 @@ export function enhancePreviewImages(root: ParentNode, deps: EnhanceImagesDeps):
         const abs0 = resolveLocalImageAbsPathFromSrc(src, currentFilePath)
         if (!abs0) return
         let abs: string = abs0
+        let triedLibraryRoot = false
         // 若图片路径来自其他设备（WebDAV 同步后常见）：旧绝对路径会失效。
         // 这里在加载失败时，尝试把它映射到"当前文档同目录 images/"下的同名文件。
         let triedRemap = false
         let triedDataFallback = false
         const onError = async () => {
+          try {
+            if (!triedLibraryRoot && currentFilePath && libraryRoot) {
+              triedLibraryRoot = true
+              const libraryAbs = resolveLibraryRootImageAbsPath(src, currentFilePath, libraryRoot)
+              if (libraryAbs && libraryAbs !== abs) {
+                try {
+                  if (typeof exists === 'function' && (await exists(libraryAbs as any))) {
+                    abs = libraryAbs
+                    const u2 = typeof convertFileSrc === 'function' ? convertFileSrc(libraryAbs) : libraryAbs
+                    try { (el as any).setAttribute('data-abs-path', libraryAbs) } catch {}
+                    el.addEventListener('error', onError, { once: true })
+                    el.src = u2
+                    return
+                  }
+                } catch {}
+              }
+            }
+          } catch {}
           try {
             if (!triedRemap && currentFilePath) {
               const remapped = guessSyncedDocImageAbsPath(currentFilePath, abs)
