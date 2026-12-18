@@ -1,4 +1,4 @@
-import { Compartment, EditorSelection, EditorState, type Extension } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, Text, type Extension } from '@codemirror/state'
 import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands'
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language'
@@ -61,13 +61,11 @@ function cmOffsetFor(text: string, offset: number): number {
   return text.slice(0, safe).replace(/\r\n|\r/g, '\n').length
 }
 
-function rawOffsetFor(text: string, separator: string): number {
-  return separator === '\r\n' ? text.replace(/\n/g, separator).length : text.length
-}
-
 export class Cm6Editor {
   private readonly view: EditorView
   private lineSeparator: string
+  private readonly separatorConfig = new Compartment()
+  private text: string
   private destroyed = false
   /** 行号栏扩展单独占一个 compartment：偏好变更时可随时增删，不动文档与选择区 */
   private readonly lineNumbersCompartment = new Compartment()
@@ -76,12 +74,13 @@ export class Cm6Editor {
   constructor(deps: Cm6EditorDeps) {
     if (!isCm6TextCompatible(deps.document)) throw new Error('CM6 不支持混合行尾，请使用源码模式')
     this.lineSeparator = lineSeparatorFor(deps.document)
+    this.text = deps.document
     const lineNumbersEnabled = deps.lineNumbers ?? getSourceLineNumbersEnabled()
     this.lineNumbersEnabled = lineNumbersEnabled
     const state = EditorState.create({
       doc: deps.document,
       extensions: [
-        EditorState.lineSeparator.of(this.lineSeparator),
+        this.separatorConfig.of(EditorState.lineSeparator.of(this.lineSeparator)),
         this.lineNumbersCompartment.of(lineNumbersEnabled ? LINE_NUMBERS_EXTENSION : NO_EXTENSIONS),
         highlightActiveLine(),
         drawSelection(),
@@ -93,7 +92,18 @@ export class Cm6Editor {
           if (this.destroyed) return
           if (update.docChanged) {
             const external = update.transactions.some(transaction => transaction.annotation(externalTransaction) === true)
-            deps.onChange({ text: this.getDoc(), external })
+            // 旧坐标均相对于同一份 startState，批量替换也只拼一次镜像。
+            let updated = ''
+            let cursor = 0
+            const before = update.startState.doc
+            const crlf = update.startState.lineBreak === '\r\n'
+            const offset = (pos: number) => crlf ? pos + before.lineAt(pos).number - 1 : pos
+            update.changes.iterChanges((from, to, _start, _end, inserted) => {
+              updated += this.text.slice(cursor, offset(from)) + inserted.sliceString(0, inserted.length, this.lineSeparator)
+              cursor = offset(to)
+            })
+            this.text = updated + this.text.slice(cursor)
+            deps.onChange({ text: this.text, external })
           }
           if (update.selectionSet) {
             const selection = this.getSelection()
@@ -122,23 +132,24 @@ export class Cm6Editor {
   }
 
   getDoc(): string {
-    return this.view.state.doc.sliceString(0, this.view.state.doc.length, this.lineSeparator)
+    return this.text
   }
 
   getSelection(): { anchor: number; head: number } {
-    const selection = this.view.state.selection.main
-    return {
-      anchor: rawOffsetFor(this.view.state.doc.sliceString(0, selection.anchor, '\n'), this.lineSeparator),
-      head: rawOffsetFor(this.view.state.doc.sliceString(0, selection.head, '\n'), this.lineSeparator),
-    }
+    const { doc, selection } = this.view.state
+    const { anchor, head } = selection.main
+    if (this.lineSeparator !== '\r\n') return { anchor, head }
+    const rawAnchor = anchor + doc.lineAt(anchor).number - 1
+    return { anchor: rawAnchor, head: head === anchor ? rawAnchor : head + doc.lineAt(head).number - 1 }
   }
 
   setSelection(anchor: number, head = anchor): void {
-    const source = this.getDoc()
-    const safeAnchor = Math.max(0, Math.min(source.length, anchor))
-    const safeHead = Math.max(0, Math.min(source.length, head))
+    const { doc } = this.view.state
+    const source = this.lineSeparator === '\r\n' ? this.getDoc() : null
+    const toPosition = (offset: number) => source === null ? clampOffset(offset, doc.length) : cmOffsetFor(source, offset)
+    const start = toPosition(anchor)
     this.view.dispatch({
-      selection: EditorSelection.single(cmOffsetFor(source, safeAnchor), cmOffsetFor(source, safeHead)),
+      selection: EditorSelection.single(start, head === anchor ? start : toPosition(head)),
     })
   }
 
@@ -153,12 +164,13 @@ export class Cm6Editor {
 
   replaceDocument(text: string, selection?: { anchor: number; head: number }): void {
     if (!isCm6TextCompatible(text)) throw new Error('CM6 不支持混合行尾，请使用源码模式')
-    this.lineSeparator = lineSeparatorFor(text)
     const current = this.getSelection()
+    this.lineSeparator = lineSeparatorFor(text)
     const rawAnchor = Math.max(0, Math.min(text.length, selection?.anchor ?? current.anchor))
     const rawHead = Math.max(0, Math.min(text.length, selection?.head ?? current.head))
     this.view.dispatch({
-      changes: { from: 0, to: this.view.state.doc.length, insert: text },
+      changes: { from: 0, to: this.view.state.doc.length, insert: Text.of(text.split(this.lineSeparator)) },
+      effects: this.separatorConfig.reconfigure(EditorState.lineSeparator.of(this.lineSeparator)),
       selection: EditorSelection.single(cmOffsetFor(text, rawAnchor), cmOffsetFor(text, rawHead)),
       annotations: [externalTransaction.of(true), Transaction.addToHistory.of(false)],
     })

@@ -16,6 +16,7 @@ import {
   EditorMode,
 } from './types'
 import { normalizeOfficePreviewTabState } from '../core/officePreviewPath'
+import type { SaveSnapshot } from '../core/saveCoordinator'
 
 export interface TabManagerHooks {
   // 获取当前编辑器内容
@@ -69,6 +70,8 @@ export class TabManager {
    * 令牌让「只有最近一次状态恢复可以落地」成为可判定条件。
    */
   private restoreToken = 0
+  private selectionRequest = 0
+  private deferred = new WeakMap<TabDocument, (path: string) => Promise<string>>()
   private hooks: TabManagerHooks | null = null
   private listeners: TabEventListener[] = []
   private initialized = false
@@ -263,21 +266,11 @@ export class TabManager {
     this.hooks.setDirty(tab.dirty)
 
     // 恢复位置（延迟执行，等待渲染完成）
-    const savedDirty = tab.dirty
     const hooks = this.hooks
-    const tokenAtSchedule = token
     requestAnimationFrame(() => {
-      if (!hooks) return
-      // rAF 在下一次绘制才执行，期间的切换同样可能已经发生。
-      // 过期回调若继续写入，会把上一个标签的 dirty 抹到当前标签上，
-      // 随后 saveCurrentTabState 将其固化 —— 用户关闭有未保存改动的标签时
-      // 就不再收到提示了。
-      if (tokenAtSchedule !== this.restoreToken) return
-      if (this.activeTabId !== tab.id) return
+      if (superseded() || noLongerActive() || hooks.getEditorContent() !== tab.content) return
       hooks.setScrollTop(tab.scrollTop)
       hooks.setCursorPos(tab.cursorLine, tab.cursorCol)
-      // 再次确保 dirty 状态正确（处理异步回调可能导致的状态变化）
-      hooks.setDirty(savedDirty)
     })
 
     // 刷新 UI（同样只在本次恢复仍然有效时执行）
@@ -290,6 +283,7 @@ export class TabManager {
    * 创建新空白标签并激活
    */
   createNewTab(): TabDocument {
+    this.selectionRequest++
     // 保存当前标签状态
     this.saveCurrentTabState()
 
@@ -316,11 +310,40 @@ export class TabManager {
     return tab
   }
 
+  restoreInactive(path: string, index: number, load: (path: string) => Promise<string>): void {
+    if (this.findTabByPath(path)) return
+    const tab = createTabFromFile(path, '')
+    tab.mode = this.hooks?.getMode() ?? 'preview'
+    tab.wysiwygEnabled = this.hooks?.getWysiwygEnabled() ?? false
+    this.deferred.set(tab, load)
+    this.tabs.splice(index, 0, tab)
+    this.emit({ type: 'tab-created', tab })
+  }
+
+  private async loadDeferred(tab: TabDocument): Promise<boolean> {
+    const load = this.deferred.get(tab)
+    if (!load || !tab.filePath) return true
+    const path = tab.filePath
+    try {
+      const content = await load(path)
+      if (tab.filePath !== path || this.findTabById(tab.id) !== tab) return false
+      if (this.deferred.delete(tab) && !tab.dirty) {
+        tab.content = content
+        tab.wysiwygEnabled = this.hooks?.getWysiwygEnabled() ?? tab.wysiwygEnabled
+      }
+      return true
+    } catch (error) {
+      console.warn('[tabs] 读取延迟加载的文档失败', error)
+      return false
+    }
+  }
+
   /**
    * 打开文件为新标签（或激活已有标签）
    * 返回 true 表示需要加载文件，false 表示已有标签被激活
    */
   openFile(filePath: string, content?: string): { needLoad: boolean; tab: TabDocument } {
+    this.selectionRequest++
     // 检查是否已打开
     const existingTab = this.findTabByPath(filePath)
     if (existingTab) {
@@ -352,6 +375,7 @@ export class TabManager {
   updateTabContent(tabId: string, content: string): void {
     const tab = this.findTabById(tabId)
     if (tab) {
+      this.deferred.delete(tab)
       tab.content = content
       tab.dirty = false
       this.emit({ type: 'tab-updated', tab })
@@ -372,6 +396,8 @@ export class TabManager {
     const normalized = filePath.replace(/\\/g, '/')
     const target = this.tabs.find(t => t.filePath && t.filePath.replace(/\\/g, '/') === normalized)
     if (!target) return
+    this.selectionRequest++
+    this.deferred.delete(target)
 
     const fromTabId = this.activeTabId
     this.activeTabId = target.id
@@ -390,10 +416,14 @@ export class TabManager {
    * 切换到指定标签
    */
   async switchToTab(tabId: string): Promise<boolean> {
+    const request = ++this.selectionRequest
     if (tabId === this.activeTabId) return true
 
     const targetTab = this.findTabById(tabId)
     if (!targetTab) return false
+    if (this.deferred.has(targetTab)) {
+      if (!await this.loadDeferred(targetTab) || request !== this.selectionRequest) return false
+    }
 
     // 保存当前标签状态
     this.saveCurrentTabState()
@@ -404,6 +434,7 @@ export class TabManager {
 
     // 恢复目标标签状态
     await this.restoreTabState(targetTab)
+    if (this.getActiveTab() !== targetTab) return false
 
     this.emit({ type: 'tab-switched', fromTabId, toTabId: tabId })
     return true
@@ -423,12 +454,13 @@ export class TabManager {
     // 只更新 TabDocument 是不够的 —— 紧接着的 exportState 会用编辑器里的
     // 旧内容把它覆盖掉。
     if (override && override.content !== undefined) {
+      this.deferred.delete(targetTab)
       targetTab.content = override.content
     }
     if (override && override.dirty !== undefined) {
       targetTab.dirty = override.dirty
     }
-    await this.restoreTabState(targetTab)
+    if (tabId === this.activeTabId) await this.restoreTabState(targetTab)
     this.emit({ type: 'tab-updated', tab: targetTab })
     return true
   }
@@ -446,11 +478,13 @@ export class TabManager {
     if (tabIndex === -1) return false
 
     const tab = this.tabs[tabIndex]
+    const currentContent = () => this.activeTabId === tabId && this.hooks ? this.hooks.getEditorContent() : tab.content
+    const closingContent = currentContent()
 
     // 如果有未保存内容，询问用户
     if (tab.dirty && confirmUnsaved) {
       const confirmed = await confirmUnsaved()
-      if (!confirmed) return false
+      if (!confirmed || this.tabs[tabIndex] !== tab || currentContent() !== closingContent) return false
     }
 
     // 如果是当前标签，需要切换到其他标签
@@ -463,6 +497,12 @@ export class TabManager {
         nextTabId = this.tabs[tabIndex - 1].id
       }
 
+      const next = nextTabId ? this.findTabById(nextTabId) : null
+      if (next && this.deferred.has(next)) {
+        const request = ++this.selectionRequest
+        if (!await this.loadDeferred(next) || currentContent() !== closingContent) return false
+        if (request !== this.selectionRequest || this.tabs[tabIndex] !== tab || this.activeTabId !== tabId) return false
+      }
       // 移除标签
       this.tabs.splice(tabIndex, 1)
 
@@ -544,9 +584,22 @@ export class TabManager {
     this.emit({ type: 'tab-updated', tab })
   }
 
-  /**
-   * 标记当前标签为已保存
-   */
+  finishSave({ tab, originalPath, path, content }: SaveSnapshot): boolean {
+    if (!tab || this.findTabById(tab.id) !== tab || tab.filePath !== originalPath) return false
+    const active = tab === this.getActiveTab() && this.hooks
+    if (active) {
+      if (active.getCurrentFilePath() !== originalPath) return false
+      tab.content = active.getEditorContent()
+      if (path !== originalPath) active.setCurrentFilePath(path)
+    }
+    tab.filePath = path
+    // 用原始文本比较版本，同时覆盖没有派发 input 的程序化修改。
+    tab.dirty = tab.content !== content
+    if (active) active.setDirty(tab.dirty)
+    this.emit({ type: 'tab-updated', tab })
+    return !!active && !tab.dirty
+  }
+
   markCurrentTabSaved(): void {
     const tab = this.getActiveTab()
     if (tab) {
@@ -729,6 +782,7 @@ export class TabManager {
   async importState(state: PersistedTabState, loadFileContent: (path: string) => Promise<string>): Promise<void> {
     if (state.tabs.length === 0) return
 
+    this.selectionRequest++
     this.tabs = []
 
     for (const saved of state.tabs) {

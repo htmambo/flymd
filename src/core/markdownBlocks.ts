@@ -21,6 +21,7 @@ export const OVERSIZED_BLOCK_LINES = 512
 export interface MarkdownBlock {
   index: number
   key: string
+  renderedHtml?: string
   type: string
   tokens: Token[]
   startLine: number
@@ -175,6 +176,9 @@ function buildModelFromTokens(
   const headings: MarkdownHeading[] = []
   const usedHeadingIds = new Set<string>()
   const keyOrdinals = new Map<string, number>()
+  const references = env.references ? hashText(JSON.stringify(env.references)) : ''
+  // 脚注定义没有独立的行映射，序号和回链取决于全文引用顺序。
+  const footnotes = env.footnotes ? hashText(source) : ''
   let requiresLegacy = false
   let taskCount = 0
 
@@ -201,7 +205,9 @@ function buildModelFromTokens(
     const originalStart = lineStart(originalLineStarts, startLine + originalLineOffset, originalSource.length)
     const originalEnd = lineStart(originalLineStarts, endLine + originalLineOffset, originalSource.length)
     const sourceSlice = source.slice(sourceStart, sourceEnd)
-    const baseKey = `${startLine}:${first.type}:${hashText(sourceSlice)}`
+    const context = first.type === 'footnote_block_open' || sourceSlice.includes('[^') || sourceSlice.includes('^[')
+      ? footnotes : sourceSlice.includes('[') ? references : ''
+    const baseKey = [first.type, hashText(sourceSlice), context].join(':')
     const ordinal = keyOrdinals.get(baseKey) ?? 0
     keyOrdinals.set(baseKey, ordinal + 1)
     const key = ordinal ? `${baseKey}:${ordinal}` : baseKey
@@ -261,6 +267,7 @@ function buildModelFromTokens(
 }
 
 export function renderMarkdownBlock(model: MarkdownBlockModel, block: MarkdownBlock, md: MarkdownIt): string {
+  if (block.renderedHtml !== undefined) return block.renderedHtml
   const html = (md.renderer as any).render(block.tokens, md.options, model.env) as string
   return stripStrongBoundaryGuard(html)
 }
@@ -272,7 +279,15 @@ export function renderAllMarkdownBlocks(model: MarkdownBlockModel, md: MarkdownI
 export class MarkdownBlockModelCache {
   private readonly models = new Map<string, MarkdownBlockModel>()
 
-  constructor(private readonly maxEntries = 3) {}
+  constructor(private readonly maxEntries = 3, private readonly budget = 48 * 1024 * 1024) {}
+
+  private estimatedBytes(): number {
+    let total = 0
+    for (const model of this.models.values()) {
+      total += model.source.length * 4 + model.tokens.length * 640 + model.blocks.length * 512
+    }
+    return total
+  }
 
   get(source: string): MarkdownBlockModel | null {
     const model = this.models.get(source)
@@ -284,8 +299,14 @@ export class MarkdownBlockModelCache {
 
   set(source: string, model: MarkdownBlockModel): MarkdownBlockModel {
     this.models.delete(source)
+    const bytes = new TextEncoder().encode(source).byteLength
+    const limit = bytes > 500 * 1024 ? 1 : bytes > 100 * 1024 ? 2 : 3
+    if (bytes > 2 * 1024 * 1024) {
+      this.clear()
+      return model
+    }
     this.models.set(source, model)
-    while (this.models.size > this.maxEntries) {
+    while (this.models.size > Math.min(this.maxEntries, limit) || this.estimatedBytes() > this.budget) {
       const oldest = this.models.keys().next().value
       if (oldest === undefined) break
       this.models.delete(oldest)

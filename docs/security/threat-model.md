@@ -13,7 +13,7 @@
 |---|---|---|---|---|
 | **T1** | 插件源被投毒 | 同时控制插件的 `manifest.json` 与 `main.js`（同源同次下载） | 扩展市场安装 / 自动更新 | 更新必须带**市场钉死的摘要**，缺失即拒绝；激活期复验落盘字节；索引 33 条全部钉摘要 |
 | **T2** | 恶意共享库 | 在库目录里放 `.git/config`、`.gitattributes`、`.flymd/ai-scope.json`、符号链接 | 用户打开外来文件夹作为库 | git 加固（`-c` 覆盖 + 空 config + filter 四键中和 + plumbing 暂存）；库级配置无权解禁技术目录；旁路文件用 `O_EXCL` |
-| **T3** | 恶意第三方插件 | 与宿主同 realm，可直接调 `window.__TAURI_INTERNALS__.invoke` 绕过 JS 命令名单 | 插件安装后 | 删除原语可信根改由服务端维护；PicList/S3/图床的目标校验；`force_remove_path` 入 denylist |
+| **T3** | 恶意第三方插件 | 请求读取或修改文档、操作宿主 UI | 插件激活后 | 默认使用独立中继窗口和 Worker，主窗口核验每次调用的权限 |
 | **T4** | 渲染层被内容攻破 | 构造 HTML / SVG / 超长输入 / 恶意 CSS | 打开恶意 `.md`、粘贴外部 HTML | 预览消毒 fail-closed；Mermaid SVG 三点收敛 + CSS 清洗层；粘贴路径改用项目消毒配置；markdown-it 升到修复版本 |
 | **T5** | 恶意协作客户端 / 服务端用户 | 连 WebSocket、爆破口令、抢房间名、放大广播 | OSserver | XFF 需显式信任；限流键改「真实 IP + room」+ 房间级计数；房间内容 TTL 回收但口令哈希保留 24h；字段长度截断；房间级 update 预算；未认证连接上限 |
 | **T6** | 本地恶意软件 / 共享主机其他用户 | 读 DB、读 `/tmp`、读钥匙串 | 主机 | 上游凭据加密落库（主密钥来自环境变量，缺失即拒绝启动）；Office 缓存迁出共享 tmp；`is_internal_app_path` 不再把整个 `temp_dir()` 当内部路径 |
@@ -39,7 +39,7 @@
 | asset 协议 | 同上 | 去掉 `"**"` 与 `"$HOME/**"` |
 | HTTP | 同上 | `http:default` 只留 `https://*:*` |
 | 门禁 | `scripts/check-tauri-scope.mjs` | 扫描 `tauri.conf.json` 内联 capability **与** `src-tauri/capabilities/*.json`；接入 `pnpm build` |
-| 命令边界 | `src/extensions/pluginHost.ts` | denylist / public API 互斥且并集等于真实命令集；**名单是防误用护栏，不是安全边界**（插件同 realm） |
+| 命令边界 | `src/extensions/isolatedPlugin.ts`、`src-tauri/src/main.rs` | 中继窗口仅拥有事件权限，Rust 分发器拒绝其自定义命令。主窗口内的兼容模式沿用 JS 命令名单 |
 
 > **门禁的设计取舍**：门禁拦截「全盘通配」（`"**"`、`/**`、`$HOME/**`）与明文 http，但**放行** `$APPDATA/**` 这类应用私有目录的递归授权——那是收敛后的正当授权，改成 allowlist 会误伤。判定逻辑见脚本内的 `WILDCARD_PATTERNS` / `ASSET_WILDCARD_PATTERNS`。
 
@@ -73,7 +73,7 @@
 | 先装后切 | `src/extensions/runtime.ts` | 装到 `.staging-<id>` → 校验通过 → 切换；失败保留旧版本 |
 | 路径净化 | `src/extensions/pluginPath.ts` | id 白名单 + 拒绝 `..`/分隔符/绝对路径；`safePluginDir` 复验历史记录 |
 
-> **本层无法闭合的缺口**：市场索引本身**尚未签名**，而其默认源是**可变分支**（`raw.githubusercontent.com/.../main/index.json`）。能替换该分支内容的人就能改掉所有摘要并同时投放恶意 `main.js`。PKI 方案见 `update-signing-assessment.md`。
+> 配置 `FLYMD_DISTRIBUTION_KEYS` 的生产构建要求更新清单与远程市场索引通过 Ed25519 验签。缓存命中也要重新验证索引原文。发布配置见 `update-signing-assessment.md`。
 
 ### 第六层：服务端（防 T5/T6）
 
@@ -91,11 +91,11 @@
 
 | 风险 | 为什么接受 | 缓解/计划 |
 |---|---|---|
-| 插件与宿主同 realm | 进程级隔离是另一项工程（`plugin-isolation-plan.md`） | 命令名单 + 供应链信任锚 + 安装风险确认；JS 名单**不是**安全边界 |
-| 市场索引未签名 | 需要发布密钥管理与轮换流程 | `update-signing-assessment.md`；短期依赖钉死摘要 + 用户确认展示 |
+| 兼容模式扩展与宿主共享运行环境 | 旧扩展依赖主窗口 API | 对每个扩展单独确认，授权绑定代码摘要和权限集合，详见 `plugin-isolation-plan.md` |
+| 未配置公钥的构建依赖市场来源 | 兼容本地构建 | 生产发布配置 Ed25519 公钥和签名密钥，详见 `update-signing-assessment.md` |
 | `tauri-plugin-http` 的 `unsafe-headers` | 该 feature 存在时会给每个请求注入 `Origin: tauri://localhost`，本环境无法对真实服务端回归验证 | 前端未使用被禁 header；下一版实机验证后再删 |
 | 明文 http 的 WebDAV | `http:default` 已移除明文放行 | 需新增 Rust 侧 WebDAV 代理命令（自定义方法 + Basic 认证 + 逐跳复验） |
-| `$TEMP/**` 在静态 fs scope 内 | 应用需要写临时目录 | 下一版可收紧为 `$TEMP/flymd/**` |
+| 临时文件访问 | 导出功能需要临时文件 | 静态临时目录授权限于 `$TEMP/flymd/**`，构建门禁检查递归通配 |
 | 三个 `FLYMD_STRICT_*_SCOPE` 默认关闭 | 兼容既有用户，避免升级即不可用 | 上线前手动置 1；`FLYMD_STRICT_FS_SCOPE=1` 会要求库目录重新授权一次 |
 
 ---

@@ -1792,6 +1792,7 @@ dependencies = [
  "keyring",
  "percent-encoding",
  "reqwest 0.12.24",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

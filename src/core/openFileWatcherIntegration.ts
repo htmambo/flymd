@@ -74,7 +74,7 @@ export interface OpenFileWatcherIntegration {
   /** 自写入开始 — write 之前调用,设抑制窗口(无 stat,用于 race 防护)。可选 path 用于 saveAs 切路径场景 */
   beginSelfWriteCurrent(path?: string | null): void
   /** 自写入完成 — write 之后调用,刷新 snapshot */
-  finishSelfWriteCurrent(): void
+  finishSelfWriteCurrent(path?: string): void
   /** 切回标签时 stat 复检(命中后自动跑策略) */
   revalidateCurrent(): Promise<RevalidateResult>
   /** 偏好切换 */
@@ -285,8 +285,8 @@ export function attachExternalChangeWatcher(
     }
   }
 
-  function finishSelfWriteCurrent(): void {
-    const fp = deps.getCurrentFilePath()
+  function finishSelfWriteCurrent(path?: string): void {
+    const fp = path ?? deps.getCurrentFilePath()
     if (!fp) return
     try { deps.watcher.finishSelfWrite(fp) } catch (e) {
       logWarn('[openFileWatcherIntegration] finishSelfWrite failed', { filePath: fp, err: String(e) })

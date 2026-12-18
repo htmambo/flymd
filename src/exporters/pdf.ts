@@ -65,7 +65,7 @@ async function waitForImagesIn(root: ParentNode, timeoutMs = 20000): Promise<voi
 async function getHttpClient(): Promise<{ fetch: any; kind: 'tauri' | 'browser' } | null> {
   // 优先使用 tauri plugin-http（可绕过浏览器 CORS），否则回退到 window.fetch（仍会受 CORS 限制）
   try {
-    const mod: any = await import('@tauri-apps/plugin-http')
+    const mod: any = await import('../core/policyHttp')
     if (typeof mod?.fetch === 'function') return { fetch: mod.fetch, kind: 'tauri' }
   } catch {}
   try {

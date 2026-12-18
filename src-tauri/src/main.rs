@@ -4,12 +4,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tauri::{Manager, Emitter, State};
+use std::sync::atomic::Ordering;
 use tauri_plugin_fs::FsExt;
 
 mod ai_guard;
 mod git_safe;
 mod hardening;
-use std::sync::atomic::Ordering;
+mod distribution;
+
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONLINE_AI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[tauri::command]
+fn set_network_policy(offline: bool, online_ai: bool) {
+  // WebView 的离线 CSP 会持续到重启，其他窗口也必须遵循相同策略。
+  OFFLINE.fetch_or(offline, Ordering::Relaxed);
+  ONLINE_AI.store(online_ai, Ordering::Relaxed);
+}
+
+fn require_network() -> Result<(), String> {
+  if OFFLINE.load(Ordering::Relaxed) { return Err("已启用离线模式".into()); }
+  Ok(())
+}
 // 全局共享：保存通过“打开方式/默认程序”传入且可能早于前端监听的文件路径
 #[derive(Default)]
 struct PendingOpenPath(std::sync::Mutex<Option<String>>);
@@ -702,6 +718,7 @@ fn s3_cache_insert_bounded(
 
 #[tauri::command]
 async fn upload_to_s3(req: UploadReq, state: State<'_, AppState>) -> Result<UploadResp, String> {
+  require_network()?;
   // 使用 AWS SDK for Rust 直传，行为与 PicList（SDK）一致；仅构建机需工具链，用户零依赖。
   use aws_sdk_s3 as s3;
   use aws_config::meta::region::RegionProviderChain;
@@ -1005,6 +1022,7 @@ async fn flymd_list_uploaded_images(app: tauri::AppHandle) -> Result<Vec<Uploade
 
 #[tauri::command]
 async fn flymd_delete_uploaded_image(app: tauri::AppHandle, req: UploaderDeleteReq, state: State<'_, AppState>) -> Result<(), String> {
+  require_network()?;
   // 1) 使用当前配置删除远端对象
   use aws_config::meta::region::RegionProviderChain;
   use aws_sdk_s3 as s3;
@@ -1215,6 +1233,7 @@ async fn flymd_imgla_upload(
   req: ImgLaUploadReq,
   state: State<'_, AppState>,
 ) -> Result<ImgLaUploadResp, String> {
+  require_network()?;
   use reqwest::multipart::{Form, Part};
   use serde_json::Value;
 
@@ -1325,6 +1344,7 @@ async fn flymd_imgla_list_albums(
   req: ImgLaAuthReq,
   state: State<'_, AppState>,
 ) -> Result<Vec<ImgLaAlbum>, String> {
+  require_network()?;
   use std::collections::HashSet;
   use serde_json::Value;
 
@@ -1386,6 +1406,7 @@ async fn flymd_imgla_list_strategies(
   req: ImgLaAuthReq,
   state: State<'_, AppState>,
 ) -> Result<Vec<ImgLaStrategy>, String> {
+  require_network()?;
   use serde_json::Value;
 
   fn short_text(s: &str, max: usize) -> String {
@@ -1531,6 +1552,7 @@ async fn flymd_imgla_list_images(
   req: ImgLaListImagesReq,
   state: State<'_, AppState>,
 ) -> Result<Vec<UploadedImageRecord>, String> {
+  require_network()?;
   use serde_json::Value;
 
   // base URL 必须过目标校验：公网强制 https，本机/私网需白名单。
@@ -1606,6 +1628,7 @@ async fn flymd_imgla_delete_image(
   req: ImgLaDeleteReq,
   state: State<'_, AppState>,
 ) -> Result<(), String> {
+  require_network()?;
   use std::fs;
   use serde_json::Value;
 
@@ -1901,6 +1924,7 @@ fn validate_service_base(raw: &str, allow_env: &str) -> Result<String, String> {
 
 #[tauri::command]
 async fn http_xmlrpc_post(req: XmlHttpReq, state: State<'_, AppState>) -> Result<String, String> {
+  require_network()?;
   let target = validate_xmlrpc_url(&req.url)?;
   // 主机名解析到 link-local/metadata 的初始请求也拒绝（重定向由 client policy 逐跳校验）。
   let host_for_dns = target.host_str().unwrap_or("").to_string();
@@ -1980,6 +2004,8 @@ async fn ai_novel_api(
   req: AiNovelApiReq,
   state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
+  require_network()?;
+  if !ONLINE_AI.load(Ordering::Relaxed) { return Err("已关闭在线 AI 服务".into()); }
   let path = ai_novel_validate_path(&req.path)?;
   let method = req.method.trim().to_uppercase();
   if method != "GET" && method != "POST" {
@@ -2112,6 +2138,7 @@ async fn flymd_piclist_upload(
   state: State<'_, AppState>,
   app: tauri::AppHandle,
 ) -> Result<String, String> {
+  require_network()?;
   use serde_json::Value;
   use url::form_urlencoded;
 
@@ -2629,70 +2656,33 @@ async fn scan_dirs_doc_presence(
   .map_err(|e| format!("join error: {e}"))?
 }
 
-// 库内全文搜索：递归扫描 root 下的 md/markdown/txt 文件，返回每个文件的首个命中行
-#[derive(serde::Serialize)]
-struct FlymdSearchHit {
-  path: String,
-  line: usize, // 1-based
-  snippet: String,
-}
+mod content_search;
+mod search_session;
 
-struct FlymdSearchHitRaw {
-  idx: usize,
-  hit: FlymdSearchHit,
-}
-
-// 把查询串拆成多个关键词：空格分隔（AND 语义），引号（支持 "" 和 “”）包裹为短语
-fn parse_search_terms(query: &str) -> Vec<String> {
-  fn is_quote(c: char) -> bool {
-    c == '"' || c == '\u{201C}' || c == '\u{201D}'
-  }
-  let mut terms = Vec::<String>::new();
-  let mut cur = String::new();
-  let mut in_quote = false;
-  for c in query.chars() {
-    if is_quote(c) {
-      // 引号只作定界，不进入关键词；连续引号/未闭合引号都安全
-      in_quote = !in_quote;
-      continue;
-    }
-    if !in_quote && c.is_whitespace() {
-      if !cur.is_empty() {
-        terms.push(std::mem::take(&mut cur));
-      }
-      continue;
-    }
-    cur.push(c);
-  }
-  if !cur.is_empty() {
-    terms.push(cur);
-  }
-  // 去重 + 过滤纯空白短语（如 `" "`），避免冗余比较和空 snippet 命中
-  let mut out = Vec::<String>::new();
-  for t in terms {
-    let t = t.to_lowercase();
-    if t.trim().is_empty() {
-      continue;
-    }
-    if !out.contains(&t) {
-      out.push(t);
-    }
-  }
-  out
+#[tauri::command]
+fn cancel_content_search(window: tauri::WebviewWindow, request_id: String) {
+  search_session::cancel(window.label(), Some(&request_id));
 }
 
 #[tauri::command]
 async fn flymd_search_files_content(
+  window: tauri::WebviewWindow,
+  request_id: Option<String>,
   root: String,
   query: String,
   max_hits: Option<usize>,
   skip_paths: Option<Vec<String>>,
   state: State<'_, AppState>,
   app: tauri::AppHandle,
-) -> Result<Vec<FlymdSearchHit>, String> {
+) -> Result<serde_json::Value, String> {
   // 库范围校验：root 之前只做 is_dir 检查，等于允许扫描整盘。
   ensure_path_in_library_scope(&root, &state, &app)?;
-  let detailed = search_files_content_core(root, query, max_hits, skip_paths).await?;
+  let session = window.label().to_owned();
+  let canonical = std::fs::canonicalize(&root).map_err(|err| err.to_string())?;
+  let (cancelled, remaining) = search_session::start(&session, request_id.clone().unwrap_or_default(), canonical, &query, skip_paths.is_some());
+  let detailed = content_search::search_files_content_core(root, query, max_hits, skip_paths, session.clone(), cancelled, remaining).await?;
+  if request_id.is_some() { return Ok(serde_json::json!(detailed)); }
+  search_session::cancel(&session, Some(""));
   // 截断标志用事件回传，而不是改返回值形状：
   // 前端 src/ui/quickSearch.ts 依赖 `RustSearchHit[]` 的形状，
   // 改成对象会直接打断现有调用；事件对现有调用完全透明。
@@ -2706,232 +2696,7 @@ async fn flymd_search_files_content(
       }),
     );
   }
-  Ok(detailed.hits)
-}
-
-/// 库内全文搜索的结果（含截断信息）。
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FlymdSearchResult {
-  hits: Vec<FlymdSearchHit>,
-  /// 候选数 / 字节预算触顶 → 结果不完整
-  truncated: bool,
-  scanned_candidates: usize,
-}
-
-/// 全文搜索的核心实现（纯逻辑，便于单测）。
-///
-/// 加固点：
-///   - 目录遍历**不跟随符号链接**（原实现用 `path.is_dir()`，会跟着 symlink 走进库外）；
-///   - 候选文件数上限 + 总字节预算：超出即置 truncated，避免把整盘读进内存；
-///   - 逐行小写复用同一个 String 缓冲（原实现每行都 to_lowercase() 分配新 String）。
-async fn search_files_content_core(
-  root: String,
-  query: String,
-  max_hits: Option<usize>,
-  skip_paths: Option<Vec<String>>,
-) -> Result<FlymdSearchResult, String> {
-  use std::collections::HashSet;
-  use std::fs;
-  use std::path::{Path, PathBuf};
-  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex};
-
-  /// 候选文件数上限：防止超大目录树把内存吃光。
-  const MAX_CANDIDATES: usize = 50_000;
-  /// 总字节预算：所有被读取文件的累计字节上限。
-  const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-
-  let root_path = PathBuf::from(root.clone());
-  if !root_path.is_dir() {
-    return Err(format!("root 不是有效目录: {}", root));
-  }
-  // 多关键词：空格分隔为 AND；引号包裹为短语
-  let terms = parse_search_terms(&query);
-  if terms.is_empty() {
-    return Ok(FlymdSearchResult { hits: Vec::new(), truncated: false, scanned_candidates: 0 });
-  }
-  let max_hits = max_hits.unwrap_or(80).max(1);
-  let skip: HashSet<PathBuf> = skip_paths
-    .unwrap_or_default()
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
-
-  let result = tauri::async_runtime::spawn_blocking(move || {
-    // 1) 递归枚举候选文件（深度上限 10，与前端 listAllFiles 一致；不跟随符号链接）
-    fn walk_dir(
-      dir: &Path,
-      depth: usize,
-      acc: &mut Vec<PathBuf>,
-      limit: usize,
-      truncated: &mut bool,
-    ) {
-      if depth > 10 {
-        return;
-      }
-      let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-      };
-      for entry in entries.flatten() {
-        if acc.len() >= limit {
-          *truncated = true;
-          return;
-        }
-        let path = entry.path();
-        // symlink_metadata 而非 metadata：目录符号链接**不递归**
-        // （跟随符号链接会让搜索走出库外，甚至形成环）。
-        let Ok(md) = fs::symlink_metadata(&path) else { continue };
-        if md.file_type().is_symlink() {
-          continue;
-        }
-        if md.is_dir() {
-          walk_dir(&path, depth + 1, acc, limit, truncated);
-        } else if crate::is_markdown_like_path(&path) {
-          acc.push(path);
-        }
-      }
-    }
-    let mut candidates = Vec::<PathBuf>::new();
-    let mut truncated = false;
-    walk_dir(&root_path, 0, &mut candidates, MAX_CANDIDATES, &mut truncated);
-    let indexed: Vec<(usize, PathBuf)> = candidates.into_iter().enumerate().collect();
-    let scanned_candidates = indexed.len();
-
-    // 2) 多线程扫描：共享队列 + 命中上限短路
-    let queue = Arc::new(Mutex::new(indexed));
-    let hits = Arc::new(Mutex::new(Vec::<FlymdSearchHitRaw>::new()));
-    let hit_count = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let bytes_read = Arc::new(AtomicUsize::new(0));
-    let budget_hit = Arc::new(AtomicBool::new(false));
-    let workers = std::thread::available_parallelism()
-      .map(|n| n.get())
-      .unwrap_or(4)
-      .clamp(2, 8);
-    const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-
-    std::thread::scope(|s| {
-      for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let hits = Arc::clone(&hits);
-        let hit_count = Arc::clone(&hit_count);
-        let done = Arc::clone(&done);
-        let bytes_read = Arc::clone(&bytes_read);
-        let budget_hit = Arc::clone(&budget_hit);
-        let terms = terms.clone();
-        let skip = &skip;
-        s.spawn(move || loop {
-          if done.load(Ordering::Relaxed) {
-            break;
-          }
-          // 字节预算用尽 → 停止扫描并标记截断
-          if budget_hit.load(Ordering::Relaxed) {
-            break;
-          }
-          let item = {
-            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.pop()
-          };
-          let (idx, path) = match item {
-            Some(v) => v,
-            None => break,
-          };
-          if skip.contains(&path) {
-            continue;
-          }
-          // 读文件；超大文件只读前 4MB，避免极端大 txt 卡死
-          let buf = match fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_FILE_BYTES => {
-              use std::io::Read;
-              match fs::File::open(&path) {
-                Ok(f) => {
-                  let mut b = Vec::new();
-                  match f.take(MAX_FILE_BYTES).read_to_end(&mut b) {
-                    Ok(_) => b,
-                    Err(_) => continue,
-                  }
-                }
-                Err(_) => continue,
-              }
-            }
-            Ok(_) => match fs::read(&path) {
-              Ok(b) => b,
-              Err(_) => continue,
-            },
-            Err(_) => continue,
-          };
-          // 字节预算：累计读取量超限即停
-          let used = bytes_read.fetch_add(buf.len(), Ordering::Relaxed) as u64;
-          if used + buf.len() as u64 > MAX_TOTAL_BYTES {
-            budget_hit.store(true, Ordering::Relaxed);
-            break;
-          }
-          // 文件级 AND：所有关键词都在文件中出现才算命中；
-          // snippet 取第一个包含任一关键词的行
-          let text = String::from_utf8_lossy(&buf);
-          let mut seen = vec![false; terms.len()];
-          let mut seen_count = 0usize;
-          let mut snippet_line = 0usize;
-          let mut snippet = String::new();
-          // 逐行小写复用同一个缓冲：原实现每行 to_lowercase() 都分配一个新 String，
-          // 长文档下 GC 压力明显。语义保持一致（Unicode 小写）。
-          let mut lower_buf = String::new();
-          for (i, line) in text.lines().enumerate() {
-            lower_buf.clear();
-            // Unicode 小写（与 to_lowercase() 语义一致）：逐字符展平写入复用的缓冲，
-            // 避免每行都新分配一个 String。
-            lower_buf.extend(line.chars().flat_map(|c| c.to_lowercase()));
-            let mut line_matched = false;
-            for (ti, t) in terms.iter().enumerate() {
-              if lower_buf.contains(t.as_str()) {
-                line_matched = true;
-                if !seen[ti] {
-                  seen[ti] = true;
-                  seen_count += 1;
-                }
-              }
-            }
-            if line_matched && snippet_line == 0 {
-              snippet_line = i + 1;
-              snippet = line.trim().chars().take(180).collect();
-            }
-            if seen_count == terms.len() {
-              break;
-            }
-          }
-          if seen_count == terms.len() {
-            hits.lock().unwrap_or_else(|e| e.into_inner()).push(FlymdSearchHitRaw {
-              idx,
-              hit: FlymdSearchHit {
-                path: path.to_string_lossy().to_string(),
-                line: snippet_line,
-                snippet,
-              },
-            });
-            if hit_count.fetch_add(1, Ordering::Relaxed) + 1 >= max_hits {
-              done.store(true, Ordering::Relaxed);
-            }
-          }
-        });
-      }
-    });
-
-    let mut raw = std::mem::take(&mut *hits.lock().unwrap_or_else(|e| e.into_inner()));
-    raw.sort_by_key(|r| r.idx); // 保持目录遍历顺序
-    raw.truncate(max_hits);
-    let truncated = truncated || budget_hit.load(Ordering::Relaxed) || raw.len() >= max_hits;
-    Ok::<FlymdSearchResult, String>(FlymdSearchResult {
-      hits: raw.into_iter().map(|r| r.hit).collect(),
-      truncated,
-      scanned_candidates,
-    })
-  })
-  .await
-  .map_err(|e| format!("join error: {e}"))??;
-
-  Ok(result)
+  Ok(serde_json::json!(detailed.hits))
 }
 
 // 为插件提供的“任意目录列表”命令：用于兼容缺失 latest.json 时从快照目录推断最新备份
@@ -2978,6 +2743,18 @@ async fn list_dir_any(path: String, state: State<'_, AppState>, app: tauri::AppH
   .map_err(|e| format!("join error: {e}"))??;
 
   Ok(entries)
+}
+
+fn guard_extension_commands<R: tauri::Runtime>(
+  handler: impl Fn(tauri::ipc::Invoke<R>) -> bool,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
+  move |request| {
+    if request.message.webview_ref().label().starts_with("extension-") {
+      request.resolver.reject("扩展中继窗口仅允许使用事件桥");
+      return true;
+    }
+    handler(request)
+  }
 }
 
 fn main() {
@@ -3112,7 +2889,7 @@ fn main() {
         // 优先 main 窗口；找不到时退化到任意活窗口；都没有则直接退出进程。
         if let Some(win) = app.get_webview_window("main") {
           let _ = win.emit("flymd://request-exit", ());
-        } else if let Some((_label, win)) = app.webview_windows().into_iter().next() {
+        } else if let Some((_label, win)) = app.webview_windows().into_iter().find(|(label, _)| label.starts_with("main-")) {
           let _ = win.emit("flymd://request-exit", ());
         } else {
           write_startup_log("[macos-menu] no webview window available, calling app.exit(0)");
@@ -3122,7 +2899,18 @@ fn main() {
     });
 
   let builder = builder
-    .invoke_handler(tauri::generate_handler![
+    .on_window_event(|window, event| {
+      if matches!(event, tauri::WindowEvent::Destroyed) {
+        search_session::cancel(window.label(), None);
+        if window.label().starts_with("main") {
+          let prefix = format!("extension-{}--", window.label());
+          for (label, child) in window.app_handle().webview_windows() {
+            if label.starts_with(&prefix) { let _ = child.destroy(); }
+          }
+        }
+      }
+    })
+    .invoke_handler(guard_extension_commands(tauri::generate_handler![
         grant_fs_scope,
         pick_library_root,
         grant_open_path,
@@ -3148,6 +2936,7 @@ fn main() {
         list_dir_any,
         // 库私有化 v2 (PR-2)
         write_file_atomic,
+        write_document_atomic,
         cleanup_stale_tmp_files,
         try_lock_file,
         unlock_file,
@@ -3161,6 +2950,9 @@ fn main() {
       flymd_ai_scope,
       flymd_ai_scope_filter,
       flymd_search_files_content,
+      cancel_content_search,
+      set_network_policy,
+      distribution::verify_market,
       scan_dirs_doc_presence,
       check_update,
       download_file,
@@ -3195,7 +2987,7 @@ fn main() {
       read_file_bytes_any,
       open_path_guarded,
       flymd_window_ready
-    ])
+    ]))
     .setup(|app| {
       init_startup_log(&app.handle());
       write_startup_log("[setup] begin");
@@ -3519,6 +3311,8 @@ fn match_linux_assets(assets: &[GhAsset]) -> (Option<&GhAsset>, Option<&GhAsset>
 fn match_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
   for a in assets {
     let n = a.name.to_ascii_lowercase();
+    // 同一发布中的 MCP 服务端也有 x64.exe 后缀。
+    if n.starts_with("flymd-mcp-") { continue; }
     let is_arm = n.contains("arm64") || n.contains("aarch64") || n.contains("armv7");
     if is_arm { continue; }
     if (n.ends_with(".exe") || n.ends_with(".msi")) && (n.contains("x64") || n.contains("x86_64") || n.contains("amd64")) {
@@ -3530,6 +3324,7 @@ fn match_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
 
 #[tauri::command]
 async fn check_update(_force: Option<bool>, include_prerelease: Option<bool>, state: State<'_, AppState>) -> Result<CheckUpdateResp, String> {
+  require_network()?;
   // 当前版本：与 tauri.conf.json 一致（构建时可由环境注入，这里直接读取 Cargo.toml 同步版本）
   let current = env!("CARGO_PKG_VERSION").to_string();
   let (os_tag, _arch_tag) = os_arch_tag();
@@ -3558,6 +3353,7 @@ async fn check_update(_force: Option<bool>, include_prerelease: Option<bool>, st
   let n_new = norm_ver(&latest_tag);
   let has_update = is_better(&n_new, &n_cur);
 
+  if has_update { distribution::verify_release(&latest, &state.http).await?; }
   // 组装资产信息
   let mut asset_win = None;
   let mut asset_linux_appimage = None;
@@ -3623,6 +3419,7 @@ async fn check_update(_force: Option<bool>, include_prerelease: Option<bool>, st
   // 渲染进程后续只能下载这里出现过的 URL，且摘要由 Rust 决定，不能由调用方提供。
   if let Ok(mut map) = state.pending_assets.lock() {
     map.clear();
+    if has_update {
     for a in [
       &asset_win,
       &asset_linux_appimage,
@@ -3636,6 +3433,7 @@ async fn check_update(_force: Option<bool>, include_prerelease: Option<bool>, st
       if let Some(hex) = a.sha256.as_deref() {
         register_update_asset(&mut map, &a.direct_url, hex);
       }
+    }
     }
   }
 
@@ -3702,6 +3500,7 @@ async fn download_file(
   expected_sha256: Option<String>,
   state: State<'_, AppState>,
 ) -> Result<String, String> {
+  require_network()?;
   // 上限 512MB：更新包远小于此值，同时阻断磁盘填充型 DoS。
   const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -4668,6 +4467,17 @@ fn sensitive_home_hit(
   home: Option<&std::path::Path>,
 ) -> Option<Vec<String>> {
   let home = home?;
+  // 用户目录中的敏感目录可能映射到另一个卷。按实际目标同时保护其子目录。
+  for name in hardening::SENSITIVE_HOME_DIR_NAMES.iter().chain(hardening::SENSITIVE_HOME_DIR_SUBPATHS.iter()) {
+    let alias = home.join(name);
+    if hardening::is_symlink(&alias) {
+      if let Ok(target) = alias.canonicalize() {
+        if canon.starts_with(&target) {
+          return Some(vec![name.to_string()]);
+        }
+      }
+    }
+  }
   let rel = hardening::relative_path_under(home, canon, hardening::CASE_INSENSITIVE_FS)?;
   let segs = hardening::normalize_segments(&rel, hardening::CASE_INSENSITIVE_FS);
   if segs.is_empty() {
@@ -5024,59 +4834,24 @@ fn gen_lock_token() -> String {
 async fn write_file_atomic(path: String, content: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
   validate_any_path_arg(&path)?;
   ensure_path_in_library_scope(&path, &state, &app)?;
-  use std::fs;
-  use std::io::Write;
-  use std::path::PathBuf;
-
-  let pathbuf = PathBuf::from(&path);
-  let tmp_path = match pathbuf.file_name() {
-    Some(name) => {
-      let mut s = name.to_os_string();
-      s.push(".tmp");
-      match pathbuf.parent() {
-        Some(p) => p.join(s),
-        None => return Err("invalid path: no parent".into()),
-      }
-    }
-    None => return Err("invalid path: no file name".into()),
-  };
-  // 旁路路径也要在库范围内：tmp 与目标同目录，但「同目录」不等于「同一权限域」。
-  ensure_path_in_library_scope(&tmp_path.to_string_lossy(), &state, &app)?;
-
-  tauri::async_runtime::spawn_blocking(move || {
-    // 确保父目录存在
-    if let Some(parent) = pathbuf.parent() {
-      if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all error: {e}"))?;
-      }
-    }
-    // 写旁路临时文件（O_EXCL + 随机后缀 + 冲突重试，同 download_file 的既有模式）
-    {
-      let (tmp_file, mut f) = create_exclusive_sidecar(&tmp_path)
-        .map_err(|e| format!("create tmp error: {e}"))?;
-      f.write_all(content.as_bytes())
-        .map_err(|e| format!("write tmp error: {e}"))?;
-      f.sync_all().map_err(|e| format!("fsync tmp error: {e}"))?;
-      // rename (POSIX 原子; Windows ReplaceFile 行为等价)
-      fs::rename(&tmp_file, &pathbuf).map_err(|e| {
-        // 失败时尽力清理旁路文件
-        let _ = fs::remove_file(&tmp_file);
-        format!("rename error: {e}")
-      })?;
-    }
-    // fsync 父目录确保 rename 元数据落盘（POSIX 需要,Windows 忽略)
-    if let Some(parent) = pathbuf.parent() {
-      if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-      }
-    }
-    Ok::<(), String>(())
-  })
-  .await
-  .map_err(|e| format!("join error: {e}"))??;
-
-  Ok(())
+  let target = hardening::canonicalize_target(std::path::Path::new(&path))?;
+  let tmp = target.with_extension("flymd.tmp");
+  ensure_path_in_library_scope(&tmp.to_string_lossy(), &state, &app)?;
+  atomic_write::write(target, content).await
 }
+
+// 原生文件对话框可单独授予一个文档的访问权。临时文件仅由后端在原目录内创建。
+#[tauri::command]
+async fn write_document_atomic(path: String, content: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+  validate_any_path_arg(&path)?;
+  let target = hardening::canonicalize_target(std::path::Path::new(&path))?;
+  if !app.fs_scope().is_allowed(&target) {
+    ensure_path_in_library_scope(&target.to_string_lossy(), &state, &app)?;
+  }
+  atomic_write::write(target, content).await
+}
+
+mod atomic_write;
 
 /// 以 O_EXCL 方式创建旁路文件（随机后缀 + 冲突重试），返回 (最终路径, 文件句柄)。
 ///
@@ -5103,10 +4878,13 @@ fn create_exclusive_sidecar(base: &std::path::Path) -> std::io::Result<(std::pat
         "旁路文件路径是符号链接，已拒绝",
       ));
     }
-    match std::fs::OpenOptions::new()
-      .create_new(true)
-      .write(true)
-      .open(&candidate)
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      options.mode(0o600);
+    }
+    match options.create_new(true).write(true).open(&candidate)
     {
       Ok(fh) => return Ok((candidate, fh)),
       Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -6721,6 +6499,15 @@ mod download_hardening_tests {
   use url::Url;
 
   #[test]
+  fn windows_update_selects_installer_even_when_mcp_is_first() {
+    let assets = ["flymd-mcp-windows-x64.exe", "flymd_2.3.0_x64-setup.exe"].map(|name| super::GhAsset {
+      name: name.into(), browser_download_url: String::new(), size: None, digest: None, content_type: None,
+    });
+    assert!(super::match_windows_asset(&assets[..1]).is_none());
+    assert_eq!(super::match_windows_asset(&assets).unwrap().name, assets[1].name);
+  }
+
+  #[test]
   fn digest_accepts_sha256_prefix_and_normalizes_case() {
     let hex = "a".repeat(64);
     let raw = format!("sha256:{}", hex.to_ascii_uppercase());
@@ -6959,7 +6746,7 @@ mod security_hardening_tests {
     ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    base
+    std::fs::canonicalize(base).unwrap()
   }
 
   fn make_state(library_root: Option<std::path::PathBuf>, open_paths: Vec<std::path::PathBuf>) -> AppState {
@@ -7364,16 +7151,14 @@ mod security_hardening_tests {
       assert!(err.contains("敏感目录"), "$HOME/{name} 应被拒: {err}");
       assert!(err.contains(name), "错误文案应指出命中的是哪个路径: {err}");
     }
-    // 真实 $HOME 下的同名目录同样命中（环境里存在时才断言）
-    if let Some(real_home) = user_home_dir() {
-      let ssh = real_home.join(".ssh");
-      if ssh.exists() {
-        let canon = std::fs::canonicalize(&ssh).unwrap();
-        assert!(
-          admit_library_root(&canon, &[canon.clone()], true, Some(&real_home)).is_err(),
-          "真实 $HOME/.ssh 应被拒"
-        );
-      }
+    #[cfg(unix)]
+    {
+      let mapped = base.join("mapped");
+      std::fs::create_dir_all(&mapped).unwrap();
+      let alias_home = base.join("alias-home");
+      std::fs::create_dir_all(&alias_home).unwrap();
+      std::os::unix::fs::symlink(&mapped, alias_home.join(".ssh")).unwrap();
+      assert!(admit_library_root(&mapped, &[mapped.clone()], true, Some(&alias_home)).is_err());
     }
     let _ = std::fs::remove_dir_all(&base);
   }

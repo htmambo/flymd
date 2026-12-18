@@ -1,4 +1,4 @@
-import { EditorState, StateEffect, StateField, type Extension } from '@codemirror/state'
+import { EditorState, StateEffect, StateField, type Extension, type Text, type Transaction } from '@codemirror/state'
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { RangeSetBuilder } from '@codemirror/state'
 
@@ -68,9 +68,36 @@ const viewInfoField = StateField.define<ViewInfo>({
   },
 })
 
+function touchesMarker(doc: Text, from: number, to: number): boolean {
+  const start = doc.lineAt(from).from
+  const end = doc.lineAt(to).to
+  return /(`{3}|~{3}|\$\$)/.test(doc.sliceString(start, end))
+}
+
+export function updateCm6Blocks(blocks: Cm6Block[], transaction: Transaction): Cm6Block[] {
+  if (!transaction.docChanged) return blocks
+  const doc = transaction.newDoc
+  let structural = false
+  transaction.changes.iterChangedRanges((from, to, newFrom, newTo) => {
+    structural ||= touchesMarker(transaction.startState.doc, from, to) || touchesMarker(doc, newFrom, newTo)
+  })
+  // 修改围栏可能影响后续任意块的开闭关系。普通编辑只需映射偏移与更新块内文本。
+  if (structural) return parseCm6Blocks(doc.toString())
+  return blocks.map(block => {
+    const from = transaction.changes.mapPos(block.from)
+    const to = transaction.changes.mapPos(block.to)
+    if (!transaction.changes.touchesRange(block.from, block.to)) {
+      return from === block.from && to === block.to ? block : { ...block, from, to }
+    }
+    const start = doc.lineAt(from).to + 1
+    const end = doc.lineAt(to).from - 1
+    return { ...block, from, to, source: doc.sliceString(start, Math.max(start, end)) }
+  })
+}
+
 const blocksField = StateField.define<Cm6Block[]>({
   create: state => parseCm6Blocks(state.doc.toString()),
-  update: (blocks, transaction) => transaction.docChanged ? parseCm6Blocks(transaction.state.doc.toString()) : blocks,
+  update: updateCm6Blocks,
 })
 
 class Cm6BlockWidget extends WidgetType {

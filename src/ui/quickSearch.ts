@@ -135,6 +135,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
 
   let searching = false
   let token = 0
+  let listRequest = 0
   let lastMode: QuickSearchMode = 'file'
   let lastQuery = ''
 
@@ -145,7 +146,12 @@ export function createQuickSearch(deps: QuickSearchDeps) {
   let fulltextHitPaths = new Set<string>() // absPath
   let fulltextFastStopped = false
 
+  let requestId: string | null = null
   function cancelSearch() {
+    if (requestId) {
+      void invoke('cancel_content_search', { requestId }).catch(() => {})
+      requestId = null
+    }
     token++
     searching = false
     try { cancelBtn?.classList.add('hidden') } catch {}
@@ -299,10 +305,12 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     showStatus('全文检索：扫描中…', { showDeep: false, showCancel: true })
     if (resultsEl) resultsEl.innerHTML = '<div class="quick-search-loading">全文扫描中…</div>'
 
+    requestId = crypto.getRandomValues(new Uint32Array(4)).join('-')
     const hitLimit = 20
     const t0 = Date.now()
     try {
-      const hits = await invoke<RustSearchHit[]>('flymd_search_files_content', {
+      const { hits, truncated } = await invoke<{ hits: RustSearchHit[]; truncated: boolean }>('flymd_search_files_content', {
+        requestId,
         root: rootAbs,
         query,
         maxHits: hitLimit,
@@ -310,11 +318,11 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       if (curToken !== token) return
       for (const h of hits || []) fulltextHitPaths.add(h.path)
       items = (hits || []).map(hitToItem)
-      fulltextFastStopped = (hits || []).length >= hitLimit
+      fulltextFastStopped = truncated
       const ms = Date.now() - t0
-      const tail = fulltextFastStopped ? '（可继续深度搜索找更多）' : ''
+      const tail = fulltextFastStopped ? '（结果已截断，可继续深度搜索）' : ''
       showStatus(`全文检索：命中 ${items.length}（${ms}ms）${tail}`, {
-        showDeep: true,
+        showDeep: fulltextFastStopped,
         showCancel: false,
       })
       render()
@@ -337,8 +345,8 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       return
     }
 
-    cancelSearch()
-    const curToken = token
+    if (!requestId) return runFulltextFast(query)
+    const curToken = ++token
     searching = true
 
     const maxHits = 80
@@ -347,7 +355,8 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     showStatus('全文检索：深度搜索中…', { showDeep: false, showCancel: true })
 
     try {
-      const hits = await invoke<RustSearchHit[]>('flymd_search_files_content', {
+      const { hits, truncated } = await invoke<{ hits: RustSearchHit[]; truncated: boolean }>('flymd_search_files_content', {
+        requestId,
         root: rootAbs,
         query,
         maxHits: remaining,
@@ -359,7 +368,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
         fulltextHitPaths.add(h.path)
         items.push(hitToItem(h))
       }
-      const stopHint = items.length >= maxHits ? `（已达上限 ${maxHits}）` : ''
+      const stopHint = truncated ? '（达到扫描或命中上限，结果已截断）' : ''
       showStatus(`全文检索：深度搜索完成，命中 ${items.length}${stopHint}`, {
         showDeep: false,
         showCancel: false,
@@ -390,10 +399,12 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       return
     }
 
+    const preflight = token
     // 先读一下配置/状态，给出更靠谱的失败提示（否则用户只看到“0 条”，以为功能坏了）
     try {
       if (typeof api.getConfig === 'function') {
         const cfg = await api.getConfig()
+        if (preflight !== token) return
         if (cfg && cfg.enabled === false) {
           showStatus('知识库索引未启用：请到 flymd-RAG 设置开启 enabled，并重建索引', { showDeep: false, showCancel: false })
           return
@@ -401,6 +412,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       }
       if (typeof api.getStatus === 'function') {
         const st = await api.getStatus()
+        if (preflight !== token) return
         if (st && typeof st.lastIndexedAt === 'number' && st.lastIndexedAt <= 0) {
           showStatus('知识库索引尚未构建：请到 flymd-RAG 设置执行“重建索引”', { showDeep: false, showCancel: false })
           return
@@ -412,6 +424,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       }
     } catch {}
 
+    if (preflight !== token) return
     cancelSearch()
     const curToken = token
     searching = true
@@ -448,7 +461,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
       showStatus('知识库搜索失败（可能未启用/未构建索引）', { showDeep: false, showCancel: false })
       render()
     } finally {
-      searching = false
+      if (curToken === token) searching = false
     }
   }
 
@@ -456,6 +469,10 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     if (!panel) return
     if ((panel as any)._bound) return
     ;(panel as any)._bound = true
+    for (const event of ['flymd-file-renamed', 'flymd-file-saved', 'flymd:library:changed']) {
+      window.addEventListener(event, () => { filesCache = null })
+    }
+    window.addEventListener('flymd:library:changed', hide)
 
     // 点击遮罩关闭
     panel.addEventListener('click', (e) => {
@@ -598,7 +615,9 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     panel.classList.add('show')
     setTimeout(() => inputEl?.focus(), 50)
 
+    const request = ++listRequest
     const root = await deps.getLibraryRoot()
+    if (request !== listRequest) return
     if (!root) {
       hide()
       deps.showError('请先选择库目录')
@@ -608,7 +627,9 @@ export function createQuickSearch(deps: QuickSearchDeps) {
     if (filesCache && filesCache.root === root && Date.now() - filesCache.at < 30_000) {
       files = filesCache.files
     } else {
-      files = await listAllFiles(root)
+      const loaded = await listAllFiles(root)
+      if (request !== listRequest) return
+      files = loaded
       filesCache = { root, at: Date.now(), files }
     }
     // 预计算小写索引（perf F-1.7）：只在清单加载时做一次
@@ -617,6 +638,7 @@ export function createQuickSearch(deps: QuickSearchDeps) {
   }
 
   function hide() {
+    listRequest++
     cancelSearch()
     try { if (filterTimer != null) { clearTimeout(filterTimer); filterTimer = null } } catch {}
     panel?.classList.remove('show')

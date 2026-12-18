@@ -18,6 +18,7 @@ import { readFile, writeFile, mkdir, exists, remove, BaseDirectory } from '@taur
 import { homeDir, desktopDir, join } from '@tauri-apps/api/path'
 import { invoke } from '@tauri-apps/api/core'
 import { t } from './i18n'
+import { networkOptions, networkOption, requestLog, setNetworkOption } from './core/networkPolicy'
 import { getPasteUrlTitleFetchEnabled, setPasteUrlTitleFetchEnabled } from './core/pasteUrlTitle'
 import { getPasteRemoteImagesEnabled, setPasteRemoteImagesEnabled } from './core/pasteRemoteImages'
 import { getSymbolAutoCompletionEnabled, setSymbolAutoCompletionEnabled } from './core/symbolAutoCompletion'
@@ -970,6 +971,15 @@ function createPanel(): HTMLDivElement {
     </div>
     <div class="theme-section theme-network-section">
       <div class="theme-title">${t('theme.networkSection')}</div>
+      ${networkOptions.map(key => `
+        <div class="theme-option">
+          <label class="theme-checkbox-label">
+            <input type="checkbox" class="theme-checkbox" id="network-${key}" />
+            <span>${t(`theme.network.${key}`)}</span>
+          </label>
+        </div>`).join('')}
+      <div class="theme-hint">${t('theme.network.hint')}</div>
+      <details id="network-log"><summary>${t('theme.network.history')}</summary><pre></pre></details>
       <div class="theme-option">
         <label class="theme-checkbox-label">
           <input type="checkbox" id="net-proxy-enabled" class="theme-checkbox" />
@@ -1919,6 +1929,21 @@ function ensureThemePanelReady(): HTMLDivElement | null {
     }
 
     // 更新检测：关闭后启动静默检测和手动检测入口都不再发起请求
+    const history = panel.querySelector<HTMLDetailsElement>('#network-log')!
+    const refreshHistory = () => {
+      history.hidden = !networkOption('logRequests')
+      history.querySelector('pre')!.textContent = requestLog()
+    }
+    refreshHistory()
+    history.addEventListener('toggle', refreshHistory)
+    for (const key of networkOptions) {
+      const control = panel.querySelector<HTMLInputElement>('#network-' + key)!
+      control.checked = networkOption(key)
+      control.addEventListener('change', () => {
+        setNetworkOption(key, control.checked)
+        refreshHistory()
+      })
+    }
     if (updateCheckDisabledToggle) {
       updateCheckDisabledToggle.checked = getUpdateCheckDisabled()
       updateCheckDisabledToggle.addEventListener('change', () => {

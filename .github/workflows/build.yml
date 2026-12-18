@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  FLYMD_DISTRIBUTION_KEYS: ${{ vars.FLYMD_DISTRIBUTION_KEYS }}
+
 jobs:
   # 轻量门禁：PR / 推主干时跑，避免为一次改动付出三平台完整打包的代价。
   check:
@@ -295,6 +298,9 @@ jobs:
 
       - name: Generate icons from Flymdnew.png
         run: pnpm exec tauri icon ./Flymdnew.png
+      - name: Test desktop on macOS
+        if: startsWith(matrix.platform, 'macos-')
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Install macOS DMG toolchain
         if: startsWith(matrix.platform, 'macos-')
         run: |
@@ -460,20 +466,36 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: flymd-*
+          path: artifacts
+
+      - name: Sign distribution manifests
+        if: env.FLYMD_DISTRIBUTION_KEYS != ''
+        env:
+          FLYMD_SIGNING_KEY: ${{ secrets.FLYMD_SIGNING_KEY }}
+        run: node scripts/sign-distribution.mjs artifacts "$GITHUB_REF_NAME"
 
       - name: Create Release
         uses: softprops/action-gh-release@26994186c0ac3ef5cae75ac16aa32e8153525f77  # v1
         with:
           files: |
-            flymd-Windows-x64/**/*
-            flymd-Windows-x64-portable/**/*
-            flymd-Linux-x64/**/*
-            flymd-macOS-universal/**/*
-            flymd-mcp-Windows-x64/**/*
-            flymd-mcp-Linux-x64/**/*
-            flymd-mcp-macOS-universal/**/*
+            artifacts/flymd-Windows-x64/**/*
+            artifacts/flymd-Windows-x64-portable/**/*
+            artifacts/flymd-Linux-x64/**/*
+            artifacts/flymd-macOS-universal/**/*
+            artifacts/flymd-mcp-Windows-x64/**/*
+            artifacts/flymd-mcp-Linux-x64/**/*
+            artifacts/flymd-mcp-macOS-universal/**/*
+            flymd-release.json
+            artifacts/index.json
+            index.json.sig
           draft: true
           generate_release_notes: true
 

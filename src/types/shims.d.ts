@@ -52,6 +52,10 @@ declare module '*?url'
 declare module '*?raw'
 declare module '*?inline'
 declare module '*?worker'
+declare module '*?worker&inline' {
+  const WorkerConstructor: new (options?: WorkerOptions) => Worker
+  export default WorkerConstructor
+}
 
 // Node 内置模块的最小声明（测试用；项目未安装 @types/node）
 declare module 'node:fs' {

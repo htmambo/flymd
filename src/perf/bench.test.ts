@@ -32,6 +32,8 @@ import { describe, it, expect, vi } from 'vitest'
 import type MarkdownIt from 'markdown-it'
 import { createPreviewMarkdownIt, documentHasFencedCode, preprocessMarkdownCore } from '../core/previewRenderer'
 import { createMarkdownBlockModel } from '../core/markdownBlocks'
+import DOMPurify from 'dompurify'
+import { sanitizePreviewWith } from '../core/sanitize'
 import { VirtualPreview } from '../core/virtualPreview'
 import { buildFileSearchIndex, filterFileIndex } from '../ui/quickSearch'
 import { makeFileList, makeLargeMarkdown } from './fixtures'
@@ -137,7 +139,10 @@ describe('性能基线 harness（F-1.9）', () => {
     expect(ms, perfMessage('preprocessMarkdownCore(50k)', ms, 'preprocessMarkdownCore50k')).toBeLessThan(threshold)
   })
 
-  it('虚拟预览块消毒批处理（挂载 300 块）', async () => {
+  it.each([
+    { height: 4000, metric: 'virtualPreviewSanitize300', real: false },
+    { height: 800, metric: 'virtualPreviewDOMPurify800', real: true },
+  ] as const)('虚拟预览 $metric（$height px 视口）', async ({ height, metric, real }) => {
     const md: MarkdownIt = await createPreviewMarkdownIt(deps)
     const source = makeLargeMarkdown(4000)
     const model = await createMarkdownBlockModel(source, md)
@@ -149,13 +154,12 @@ describe('性能基线 harness（F-1.9）', () => {
       const host = document.createElement('div')
       scroller.appendChild(host)
       document.body.appendChild(scroller)
-      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 4000 })
-
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: height })
       let sanitizeCalls = 0
-      // 模拟真实的消毒器：一次 async 边界（sanitizePreviewHtml 是 async）
-      // + 一次与块大小成比例的 CPU 工作（DOMPurify 的解析+白名单匹配）
       const sanitize = async (html: string) => {
         sanitizeCalls++
+        if (real) return sanitizePreviewWith(DOMPurify, html)
+        // 保留旧基线的异步边界和逐字符计算，供历史版本对照。
         await Promise.resolve()
         let acc = 0
         for (let i = 0; i < html.length; i++) acc = (acc * 31 + html.charCodeAt(i)) | 0
@@ -171,14 +175,37 @@ describe('性能基线 harness（F-1.9）', () => {
       return elapsed
     }
 
-    const threshold = thresholdOf('virtualPreviewSanitize300')
+    const threshold = thresholdOf(metric)
     // best-of-N：取最小值，理由同 bestOfMs（争用噪声单边，只会让测量变慢）
     const ms = await measureContentionTolerant(async () => {
       await runOnce()
     }, threshold, 9)
-    console.log(`[perf] virtualPreview sanitize: ${ms.toFixed(1)}ms, sanitize calls=${lastCalls}`)
+    console.log(`[perf] ${metric}: ${ms.toFixed(1)}ms, sanitize calls=${lastCalls}`)
     expect(lastCalls).toBeGreaterThan(0)
-    expect(ms, perfMessage('virtualPreviewSanitize(300 块)', ms, 'virtualPreviewSanitize300')).toBeLessThan(threshold)
+    expect(ms, perfMessage(metric, ms, metric)).toBeLessThan(threshold)
+  })
+
+  it('5 万行文档在文首插入空行后复用可见节点', async () => {
+    const md = await createPreviewMarkdownIt(deps)
+    const source = makeLargeMarkdown(50000)
+    const scroller = document.createElement('div')
+    const host = document.createElement('div')
+    scroller.appendChild(host)
+    document.body.appendChild(scroller)
+    Object.defineProperty(scroller, 'clientHeight', { value: 800 })
+    const renderer = new VirtualPreview(scroller, host, { md, sanitize: html => sanitizePreviewWith(DOMPurify, html) })
+    try {
+      await renderer.setDocument(await createMarkdownBlockModel(source, md))
+      const visible = Array.from(host.querySelectorAll('.virtual-block'))
+      await renderer.setDocument(await createMarkdownBlockModel('\n' + source, md))
+      const reused = visible.filter(node => host.contains(node)).length
+      console.log('[perf] 50k reused', reused, '/', visible.length)
+      expect(visible.length).toBeGreaterThan(10)
+      expect(reused / visible.length).toBeGreaterThanOrEqual(0.9)
+    } finally {
+      renderer.destroy()
+      scroller.remove()
+    }
   })
 
   it('快速搜索过滤（5000 条文件）', async () => {

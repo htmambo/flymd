@@ -1,4 +1,6 @@
 import './imePatch'
+import { initNetworkPolicy, networkAllowed } from './core/networkPolicy'
+initNetworkPolicy()
 
 /*
   flymd 主入口（中文注释）
@@ -272,6 +274,8 @@ import { shouldSanitizePreview, sanitizePreviewWith } from './core/sanitize'
 // UI 缩放与预览宽度（已拆分到 core/uiZoom.ts）
 import { applyUiZoom, zoomIn, zoomOut, zoomReset, getUiZoom, getPreviewWidth, setPreviewWidth, applyPreviewWidth, PREVIEW_WIDTH_STEP } from './core/uiZoom'
 import { showZoomBubble, showWidthBubble, NotificationManager, showModeChangeNotification } from './core/uiNotifications'
+import { tabManager } from './tabs/TabManager'
+import { queueSave } from './core/saveCoordinator'
 import { initAutoSave, type AutoSaveHandles } from './core/autoSave'
 
 // 滚动条自动隐藏
@@ -572,6 +576,7 @@ async function renderMermaidIn(root: HTMLElement): Promise<void> {
 // Mermaid 工具（已拆分到 core/mermaid.ts）
 import { isMermaidCacheDisabled, adjustExistingMermaidSvgsForScale, exportMermaidViaDialog, createMermaidToolsFor, mermaidSvgCacheVersion, getCachedMermaidSvg, cacheMermaidSvg, normalizeMermaidSvg, postAttachMermaidSvgAdjust, invalidateMermaidSvgCache } from './core/mermaid'
 import { buildSanitizedMermaidSvg } from './core/mermaidSanitize'
+import { previewHighlight } from './core/previewHighlight'
 import { createPreviewMarkdownIt, renderMarkdownCore, ensureHljsForSource } from './core/previewRenderer'
 import { enhancePreviewLinks, enhancePreviewImages } from './core/previewDomEnhance'
 // 当前 PDF 预览 URL（iframe 使用），用于页内跳转
@@ -2950,68 +2955,6 @@ async function initStore() {
   }
 }
 
-// highlight.js 按需加载：核心 + 语言模块
-let hljsCore: any = null
-
-// 常见语言别名 -> highlight.js 模块名（模块文件名与注册名一致）
-// 解决用户写 `js`、`ts`、`py` 等别名时无法命中模块的问题
-const HLJS_LANGUAGE_ALIASES: Record<string, string> = {
-  js: 'javascript', jsx: 'javascript',
-  ts: 'typescript', tsx: 'typescript',
-  py: 'python', python3: 'python',
-  rb: 'ruby',
-  'c++': 'cpp', cpp: 'cpp', hpp: 'cpp',
-  'c#': 'csharp', cs: 'csharp',
-  go: 'go', golang: 'go',
-  rs: 'rust', rustlang: 'rust',
-  sh: 'bash', shell: 'bash', zsh: 'bash', bash: 'bash',
-  ps1: 'powershell', ps: 'powershell', powershell: 'powershell',
-  yml: 'yaml', yaml: 'yaml',
-  md: 'markdown', mkd: 'markdown', markdown: 'markdown',
-  jsonc: 'json',
-  html: 'xml', htm: 'xml', xhtml: 'xml', svg: 'xml',
-  php: 'php',
-  sql: 'sql', mysql: 'sql', mariadb: 'sql',
-  postgresql: 'pgsql', postgres: 'pgsql', pgsql: 'pgsql',
-  lua: 'lua',
-  kt: 'kotlin', kts: 'kotlin', kotlin: 'kotlin',
-  swift: 'swift',
-  objc: 'objectivec', objcpp: 'objectivec', objectivec: 'objectivec',
-  scala: 'scala',
-  r: 'r',
-  matlab: 'matlab',
-  dart: 'dart', flutter: 'dart',
-  elixir: 'elixir', ex: 'elixir', exs: 'elixir',
-  erlang: 'erlang', erl: 'erlang',
-  haskell: 'haskell', hs: 'haskell',
-  clojure: 'clojure', cljs: 'clojure', clj: 'clojure',
-  groovy: 'groovy',
-  perl: 'perl', pl: 'perl',
-  latex: 'latex', tex: 'latex',
-  docker: 'dockerfile', dockerfile: 'dockerfile',
-  nginx: 'nginx',
-  apache: 'apache', httpd: 'apache',
-  vim: 'vim', viml: 'vim',
-  diff: 'diff', patch: 'diff',
-  ini: 'ini', toml: 'ini', cfg: 'ini',
-  makefile: 'makefile', make: 'makefile', mk: 'makefile',
-  cmake: 'cmake'
-}
-
-function normalizeHljsLang(lang: string): string {
-  const normalized = lang.trim().toLowerCase()
-  return HLJS_LANGUAGE_ALIASES[normalized] || normalized
-}
-
-async function ensureHljsCore(): Promise<any> {
-  if (hljsCore) return hljsCore
-  // 使用 highlight.js/lib/common 一次性加载常用语言包，
-  // 避免动态 import 语言模块在生产环境分包/路径问题导致应用白屏或高亮失效。
-  const mod = await import('highlight.js/lib/common')
-  hljsCore = mod.default || mod
-  return hljsCore
-}
-
 // 延迟加载高亮库并创建 markdown-it
 // 任务列表（阅读模式）：将 "- [ ]" / "- [x]" 渲染为复选框
 // （perf 批次 F：实例构建与纯字符串管线抽到 core/previewRenderer，此处为薄壳）
@@ -3019,9 +2962,7 @@ async function ensureHljsCore(): Promise<any> {
 // perf F-1.6：markdown-it 实例构建不再无条件加载 hljs 核心；
 // 改为按需（文档确实含围栏代码块时）加载，入口是 ensureHljsForSource。
 const previewRendererDeps = {
-  getHljsCore: () => hljsCore,
-  normalizeHljsLang,
-  ensureHljsCore,
+  ...previewHighlight,
   debugRender: DEBUG_RENDER,
 }
 async function ensureRenderer() {
@@ -3088,6 +3029,15 @@ function scheduleRenderPreview(opts?: RenderPreviewOptions): void {
 
 let _virtualPreview: VirtualPreview | null = null
 let _virtualPreviewCache: MarkdownBlockModelCache | null = null
+let cancelPendingPreview: (() => void) | undefined
+function releasePreviewCache() {
+  cancelPendingPreview?.()
+  _virtualPreviewCache?.clear()
+}
+tabManager.addEventListener(event => {
+  if (event.type === 'tab-closed') _virtualPreviewCache?.clear()
+})
+window.addEventListener('flymd:library:changed', releasePreviewCache)
 let _virtualFindTotal = 0
 let _virtualFindIndex = -1
 let _virtualFindRequestSeq = 0
@@ -3132,7 +3082,12 @@ async function renderVirtualPreview(
     const originalSource = String(editor.value || '')
     let model = _virtualPreviewCache.get(raw)
     if (!model || model.originalSource !== originalSource || model.originalLineOffset !== originalLineOffset) {
-      model = await blocks.createMarkdownBlockModel(raw, md!, { originalSource, originalLineOffset })
+      const scheduler = await import('./core/previewScheduler')
+      if (seq !== _renderPreviewSeq) return true
+      cancelPendingPreview = scheduler.cancelPendingPreview
+      const parsed = await scheduler.parsePreview(raw, md!, { originalSource, originalLineOffset })
+      if (!parsed || seq !== _renderPreviewSeq || editor.value !== originalSource) return true
+      model = parsed
       _virtualPreviewCache.set(raw, model)
     }
     if (model.requiresLegacy) return false
@@ -3157,7 +3112,7 @@ async function renderVirtualPreview(
       })
     }
 
-    const accepted = await _virtualPreview.setDocument(model)
+    const accepted = await _virtualPreview.setDocument(model, currentFilePath ?? tabManager.getActiveTabId() ?? '')
     if (!accepted || seq !== _renderPreviewSeq) return true
     const metaHost = _virtualPreview.currentMetaHost
     if (metaHost) {
@@ -3188,6 +3143,7 @@ async function renderVirtualPreview(
 // 渲染预览（带安全消毒）
 async function renderPreview(opts?: RenderPreviewOptions) {
   const seq = ++_renderPreviewSeq
+  cancelPendingPreview?.()
   // perf 批次 H：入口段（caret 注入/front matter/ensureRenderer）从函数顶部起算
   const _fnStart = performance.now()
   _nudgedCaretForThisRender = false
@@ -3336,11 +3292,6 @@ async function renderPreview(opts?: RenderPreviewOptions) {
   try {
     if (previewMeta) previewMetaLabels = (await getActiveLibrary())?.metadataLabels || null
   } catch {}
-  // Excel 公式保护 / callout 空行归一 / strong boundary 守卫 / md.render / 剥零宽守卫
-  // 已收敛到 renderMarkdownCore（perf 批次 F），顺序与原内联实现一致
-  // perf F-1.6：仅当文档确实含围栏代码块时才加载 hljs 核心。
-  // 之前是无条件 await ensureHljsCore()，纯文本文档也要加载 ~40 种语言的高亮包。
-  try { await ensureHljsForSource(previewRendererDeps, raw) } catch {}
   if (!opts?.forPrint && !wysiwyg && mode === 'preview' && getReadingRendererPreference() === 'virtual') {
     try { preview.classList.add('rendering') } catch {}
     const handled = await renderVirtualPreview(raw, mdHost, seq, previewMeta, previewMetaLabels, originalLineOffset)
@@ -3352,6 +3303,9 @@ async function renderPreview(opts?: RenderPreviewOptions) {
     try { _virtualPreview?.destroy() } catch {}
     _virtualPreview = null
   }
+  // 虚拟预览在实际解析的线程按需加载高亮库，传统预览与打印在这里加载。
+  try { await ensureHljsForSource(previewRendererDeps, raw) } catch {}
+  if (seq !== _renderPreviewSeq) return
   // perf 批次 H：分段耗时观测（总计 ≥300ms 才记录，避免刷屏）；真机卡顿可直接归因
   const _segStart = performance.now()
   try { logDebug('[renderPreview] 入口段结束，管线开始') } catch {}
@@ -3664,7 +3618,7 @@ try {
 
 async function checkUpdateInteractive() {
   try {
-    if (getUpdateCheckDisabled()) {
+    if (!networkAllowed() || getUpdateCheckDisabled()) {
       setUpdateBadge(false)
       NotificationManager.show('appUpdate', t('update.checkDisabled'), 3000)
       return
@@ -3889,10 +3843,10 @@ async function showUpdateOverlay(resp: CheckUpdateResp) {
 
 function checkUpdateSilentOnceAfterStartup() {
   try {
-    if (getUpdateCheckDisabled()) return
+    if (!networkAllowed() || getUpdateCheckDisabled()) return
     setTimeout(async () => {
       try {
-        if (getUpdateCheckDisabled()) return
+        if (!networkAllowed() || getUpdateCheckDisabled()) return
         const _t0 = performance.now()
         const resp = await invoke('check_update', { force: false, include_prerelease: false }) as any as CheckUpdateResp
         const _cost = Math.round(performance.now() - _t0)
@@ -4118,7 +4072,7 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
       const hooked = anyWin?.flymdOpenFile
       const internal = !!anyWin?.__flymdOpenFileInternal
       if (!internal && typeof hooked === 'function' && hooked !== openFile2) {
-        await hooked(preset)
+        await hooked(preset, opts)
         return
       }
     } catch {}
@@ -4215,7 +4169,9 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
     if (dirty && !_suppressOpenSwitchConfirm && selectedPath && selectedPath !== currentFilePath) {
       const doSave = await confirmNative('当前文档已修改，是否保存后再切换？', '切换文档')
       if (doSave) {
+        const owner = tabManager.getActiveTab()
         await saveFile()
+        if (dirty || owner !== tabManager.getActiveTab()) return
       }
       // 选择“否”时直接继续切换；取消由 confirmNative 返回 false 的语义中无法区分“否/取消”，因此默认视为不保存继续
     }
@@ -4381,7 +4337,45 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
   }
 }
 
-// 保存文件
+async function persistDocument(target: string): Promise<void> {
+  const owner = tabManager.getActiveTab()
+  const source = currentFilePath
+  if (isOfficePreviewCachePath(target)) return notifyOfficeReadonlyBlocked()
+  const existing = tabManager.findTabByPath(target)
+  if (existing && existing !== owner) throw new Error('目标文件已在其他标签页中打开')
+  await queueSave(owner, source, target, editor.value, async snapshot => {
+    if (owner && (owner.filePath !== source || tabManager.findTabById(owner.id) !== owner)) return
+    const opened = tabManager.findTabByPath(target)
+    if (opened && opened !== owner) throw new Error('目标文件已在其他标签页中打开')
+    extWatcherIntegration?.beginSelfWriteCurrent(target)
+    try {
+      await invoke('write_document_atomic', { path: target, content: snapshot.content })
+    } catch (error) {
+      extWatcherInstance?.abortSelfWrite(target)
+      throw error
+    }
+    extWatcherIntegration?.finishSelfWriteCurrent(target)
+    let clean = false
+    if (owner) {
+      clean = tabManager.finishSave(snapshot)
+    } else if (!tabManager.getActiveTab() && currentFilePath === source) {
+      if (source !== target) (window as any).flymdSetCurrentFilePath(target)
+      dirty = editor.value !== snapshot.content
+      clean = !dirty
+      titlebarStatusApi?.refreshTitle()
+    }
+    const detail = { path: target, tabId: owner?.id, revision: snapshot.revision }
+    window.dispatchEvent(new CustomEvent('flymd-file-saved', { detail }))
+    if (clean) {
+      statusBar?.setMessage('文件已保存')
+      setTimeout(() => { clearStatusMessage(); titlebarStatusApi?.refreshStatus() }, 2000)
+    }
+    void pushRecent(store, target).then(() => renderRecentPanel(false)).catch(error => {
+      console.warn('更新最近文件失败', error)
+    })
+  })
+}
+
 async function saveFile() {
   try {
     if (!currentFilePath) {
@@ -4403,31 +4397,7 @@ async function saveFile() {
       return
     }
 
-    logInfo('保存文件', { path: currentFilePath })
-    // 自循环抑制窗口提前到 write 之前(避免 watch 事件在 write 期间先到被误识别为外部变更)
-    try { extWatcherIntegration?.beginSelfWriteCurrent() } catch (e) { console.warn('[extWatcher] beginSelfWrite failed', e) }
-    try {
-      await writeTextFileAnySafe(currentFilePath, editor.value)
-    } catch (e: any) {
-      const isForbidden = isForbiddenPathError(e)
-      if (isForbidden && typeof invoke === 'function') {
-        await invoke('write_text_file_any', { path: currentFilePath, content: editor.value })
-      } else {
-        throw e
-      }
-    }
-    // 写入完成,标记为"自写入"以避免 2s 内的 modify 事件被当作外部变更
-    try { extWatcherIntegration?.finishSelfWriteCurrent() } catch (e) { console.warn('[extWatcher] finishSelfWrite failed', e) }
-    dirty = false
-    titlebarStatusApi?.refreshTitle()
-    // 通知标签系统文件已保存
-    // detail.path：给 recipes 这类"按保存事件触发"的消费方提供路径（现有监听者忽略 detail，向后兼容）
-    window.dispatchEvent(new CustomEvent('flymd-file-saved', { detail: { path: currentFilePath } }))
-    await pushRecent(store, currentFilePath)
-    await renderRecentPanel(false)
-    logInfo('文件保存成功', { path: currentFilePath, size: editor.value.length })
-    statusBar?.setMessage('文件已保存')
-    setTimeout(() => { clearStatusMessage(); titlebarStatusApi?.refreshStatus() }, 2000)
+    await persistDocument(currentFilePath)
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     if (msg.includes('invoke') || msg.includes('Tauri')) {
@@ -4532,6 +4502,8 @@ async function printCurrentDoc(): Promise<void> {
 
 // 另存为
 async function saveAs() {
+  const owner = tabManager.getActiveTab()
+  const source = currentFilePath
   try {
     // 检查 Tauri API
     if (typeof save !== 'function') {
@@ -4544,6 +4516,7 @@ async function saveAs() {
       logDebug('用户取消另存为操作')
       return
     }
+    if (owner !== tabManager.getActiveTab() || source !== currentFilePath) return
     logInfo('另存为文件', { path: target })
     // 导出分支：根据扩展名处理 PDF/DOCX/WPS
     const ext = (() => { const m = String(target).toLowerCase().match(/\.([a-z0-9]+)$/); return m ? m[1] : ''; })();
@@ -4574,16 +4547,7 @@ async function saveAs() {
             await writeFile(target as any, bytes as any);
           }
         }
-        const oldPath = currentFilePath;
-        currentFilePath = target;
-        dirty = false;
-        titlebarStatusApi?.refreshTitle();
-        // 切到新路径:老路径 unregister(避免继续监听旧文件),新路径 register
-        try { if (oldPath) extWatcherIntegration?.unregisterFor(oldPath) } catch {}
-        try { extWatcherIntegration?.registerFor(target) } catch (e) { console.warn('[extWatcher] registerFor (saveAs export) failed', e) }
-        try { extWatcherIntegration?.finishSelfWriteCurrent() } catch {}
-        await pushRecent(store, currentFilePath);
-        await renderRecentPanel(false);
+        extWatcherIntegration?.finishSelfWriteCurrent(target)
         logInfo('文件导出成功', { path: target, ext });
         statusBar?.setMessage('已导出');
         setTimeout(() => { clearStatusMessage(); titlebarStatusApi?.refreshStatus() }, 2000);
@@ -4593,35 +4557,7 @@ async function saveAs() {
         return;
       }
     }
-    try {
-      try { extWatcherIntegration?.beginSelfWriteCurrent(target) } catch {}
-      await writeTextFileAnySafe(target, editor.value)
-    } catch (e: any) {
-      const isForbidden = isForbiddenPathError(e)
-      if (isForbidden && typeof invoke === 'function') {
-        await invoke('write_text_file_any', { path: target, content: editor.value })
-      } else {
-        throw e
-      }
-    }
-    const oldPath = currentFilePath
-    currentFilePath = target
-    dirty = false
-    titlebarStatusApi?.refreshTitle()
-    // 通知标签系统文件已保存。
-    // saveFile 也有这一步，但另存为此前漏了：监听器（tabs/integration 的
-    // hookFileSavedEvent）会据此在路径变化时更新标签路径并清除脏标记。
-    // 缺失导致另存为之后，标签仍指向旧路径且一直显示为未保存。
-    window.dispatchEvent(new CustomEvent('flymd-file-saved', { detail: { path: target } }))
-    // 切到新路径:老路径 unregister(避免继续监听旧文件),新路径 register + markSelfWrite
-    try { if (oldPath) extWatcherIntegration?.unregisterFor(oldPath) } catch {}
-    try { extWatcherIntegration?.registerFor(target) } catch (e) { console.warn('[extWatcher] registerFor (saveAs) failed', e) }
-    try { extWatcherIntegration?.markSelfWriteCurrent() } catch {}
-    await pushRecent(store, currentFilePath)
-    await renderRecentPanel(false)
-    logInfo('文件另存为成功', { path: target, size: editor.value.length })
-    statusBar?.setMessage('文件已保存')
-    setTimeout(() => { clearStatusMessage(); titlebarStatusApi?.refreshStatus() }, 2000)
+    await persistDocument(target)
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     if (msg.includes('invoke') || msg.includes('Tauri')) {
@@ -4635,7 +4571,11 @@ async function saveAs() {
 async function newFile() {
   if (dirty) {
     const saveIt = await confirmNative('当前文档已修改，是否保存后再新建？', '新建文件')
-    if (saveIt) { await saveFile() }
+    if (saveIt) {
+      const owner = tabManager.getActiveTab()
+      await saveFile()
+      if (dirty || owner !== tabManager.getActiveTab()) return
+    }
     // 选择否/取消：继续新建但不保存（confirmNative 无法区分，按否处理）
   }
   editor.value = ''
@@ -4911,16 +4851,34 @@ async function pickRecentSetToOpen(): Promise<{ paths: string[]; active: string 
 // 批量期间通过 quiet: true 参数让 openFile2 跳过每个文件的完整预览渲染/后台所见切换/
 // 面板刷新：这些只对最终激活标签有意义，逐文件执行会把刚显示窗口的主线程占满
 // （"窗口出来了但操作要卡一会"），统一在批量结束后补一次。
-async function openRecentSetAsTabs(paths: string[], active: string | null): Promise<void> {
+async function openRecentSetAsTabs(paths: string[], active: string | null, startup = false): Promise<void> {
   _suppressOpenSwitchConfirm = true
   _suppressRecentPush = true
   _batchOpenWantsWysiwyg = false
   try {
+    // 普通文本标签只恢复元数据。PDF、Office 和扩展处理的文件继续走专用打开流程。
+    const deferText = !!active && !!tabManager.getActiveTab() && paths.every(p => /\.(md|markdown|txt)$/i.test(p))
     for (const p of paths) {
+      if (deferText && p !== active) continue
       // perf 批次 H：当前激活文件已在启动首波打开并渲染完毕——批量重开同文件会
       // 触发一次完整的 623KB 重渲染（真机实测启动序列同文件被渲染 3 遍 ≈ 30s）
       try { if (p === currentFilePath) continue } catch {}
       try { await openFile2(p, { quiet: true }) } catch (e) { console.warn('打开最近文件失败:', p, e) }
+    }
+    if (deferText && currentFilePath === active) {
+      paths.forEach((path, index) => tabManager.restoreInactive(path, index, async file => {
+        try { await invoke('grant_open_path', { path: file }) } catch {}
+        try {
+          return await readTextFileAnySafe(file)
+        } catch (error) {
+          showError('打开文件失败', error)
+          throw error
+        }
+      }))
+    } else if (deferText) {
+      for (const path of paths) {
+        if (path !== active) await openFile2(path, { quiet: true })
+      }
     }
   } finally {
     _suppressOpenSwitchConfirm = false
@@ -4945,7 +4903,7 @@ async function openRecentSetAsTabs(paths: string[], active: string | null): Prom
   // （Milkdown 初始化是重活，放空闲期执行，避免与启动首波交互争主线程）
   const wantsWysiwyg = _batchOpenWantsWysiwyg
   _batchOpenWantsWysiwyg = false
-  if (wantsWysiwyg && !wysiwyg) {
+  if (!startup && wantsWysiwyg && !wysiwyg) {
     const targetPath = currentFilePath
     const openSeq = _autoWysiwygAfterOpenSeq
     const ricW: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 800))
@@ -5009,25 +4967,20 @@ async function activatePersistedLibrary(id: string): Promise<void> {
   // 会话主导打开集合），只重置到单个空白标签供随后复用；未保存草稿随后按新库
   // 会话抢救（restoreDirtyDraftsFromSession）。
   const nextScope = getLibraryScope()
+  const tabsMod = await import('./tabs/integration')
+  // 重置或切换标签会自动保存会话，需提前取出目标库的旧草稿。
+  const drafts = tabsMod.readSessionRawWithMigration()
   if (nextScope.persisted && nextScope.id && nextScope.id !== prevScope.id) {
-    try { const m = await import('./tabs/integration'); await m.resetToBlankTabForLibrarySwitch() } catch {}
+    await tabsMod.resetToBlankTabForLibrarySwitch()
   }
   // 把新库记录的文件全量打开为标签（recent + currentFile），激活 currentFile，
   // 再抢救新库会话中的未保存草稿；无有效项则保持空白
   try {
-    let tabsMod: any = null
-    try { tabsMod = await import('./tabs/integration') } catch {}
     const { paths, active } = await pickRecentSetToOpen()
-    if (paths.length) {
-      await openRecentSetAsTabs(paths, active)
-      try { if (tabsMod) await tabsMod.restoreDirtyDraftsFromSession() } catch {}
-      if (active) {
-        try { if (tabsMod) await tabsMod.activateTabByPathIfOpen(active) } catch {}
-      }
-    } else {
-      await closeToBlank()
-      try { if (tabsMod) await tabsMod.restoreDirtyDraftsFromSession() } catch {}
-    }
+    if (paths.length) await openRecentSetAsTabs(paths, active)
+    else await closeToBlank()
+    await tabsMod.restoreDirtyDraftsFromSession(drafts)
+    if (active) await tabsMod.activateTabByPathIfOpen(active)
     // 切库最终高亮：同启动流程，草稿抢救/最终激活期间的异步事件可能清掉或
     // 移走高亮，统一在全部完成后以最终激活文档为准收尾一次
     try { await (window as any).flymdRevealInFileTree?.(currentFilePath || null) } catch {}
@@ -9438,6 +9391,7 @@ function bindEvents() {
           } finally {
             // perf 批次 I：插件就绪状态暴露给 UI（竞态窗口内触发插件命令会排队等待）
             try { (window as any).flymdPluginsReady = true } catch {}
+            performance.mark('flymd-plugins-ready')
           }
           // 插件可能注册了额外后缀（ASP），刷新文件树以应用过滤与图标规则
           await nextIdle()
@@ -9459,7 +9413,7 @@ function bindEvents() {
             }
           } catch (e) { console.warn('Office 待打开补发失败:', e) }
           await nextIdle()
-          await timedStep('核心扩展启动后检查', () => coreExtensionsMod.ensureCoreExtensionsAfterStartup(
+          if (networkAllowed('onlineAI')) await timedStep('核心扩展启动后检查', () => coreExtensionsMod.ensureCoreExtensionsAfterStartup(
             store,
             APP_VERSION,
             (p) => pluginRuntime!.activatePlugin(p),
@@ -9476,7 +9430,7 @@ function bindEvents() {
           // 它本来就是后台提示型任务（失败只提示、不影响任何已装插件的使用），
           // 因此改为不再 await ——检查自行在后台完成，结果仍以通知呈现。
           await nextIdle()
-          void timedStep('扩展更新检查', () => pluginRuntime!.checkPluginUpdatesOnStartup()).catch((e) => {
+          if (networkAllowed('pluginUpdates')) void timedStep('扩展更新检查', () => pluginRuntime!.checkPluginUpdatesOnStartup()).catch((e) => {
             try { console.warn('[Extensions] 扩展更新检查失败:', e) } catch {}
           })
         } catch (e) {
@@ -9553,7 +9507,10 @@ function bindEvents() {
             } catch {}
           })
         } catch {}
-        await setSyncBlockReasonProvider(() => isTemporaryLibraryActive() ? '临时库不参与 WebDAV 同步' : null)
+        await setSyncBlockReasonProvider(() => {
+          if (!networkAllowed()) return '已启用离线模式'
+          return isTemporaryLibraryActive() ? '临时库不参与 WebDAV 同步' : null
+        })
         await timedStep('WebDAV初始化', () => initWebdavSync())
       } catch (e) {
         console.warn('[WebDAV] 延迟初始化失败:', e)
@@ -9564,7 +9521,7 @@ function bindEvents() {
     // 无有效市场缓存时 prewarm 内部直接跳过，不在启动关键期触发网络请求）
     setTimeout(() => ric(async () => {
       try {
-        await timedStep('扩展面板预热', () => panelPrewarmExtensionsPanel())
+        if (networkAllowed()) await timedStep('扩展面板预热', () => panelPrewarmExtensionsPanel())
       } catch (e) {
         console.warn('[ExtensionsPanel] 延迟预热失败:', e)
       }
@@ -9602,7 +9559,7 @@ function bindEvents() {
         }
         if (path && typeof path === 'string') {
           handledStartupOpenPath = true
-          void openFile2(path)
+          await openFile2(path)
         } else {
           // macOS 兜底：通过后端命令读取启动参数，获取 Finder "打开方式"传入的文件
           // （get_cli_args 幂等，复用启动时缓存的 startupCliArgs，不再二次 IPC）
@@ -9617,7 +9574,7 @@ function bindEvents() {
                 if (low.startsWith('-psn_')) return false
                 return /\.(md|markdown|txt|pdf)$/.test(low)
               })
-              if (pick) { handledStartupOpenPath = true; void openFile2(pick) }
+              if (pick) { handledStartupOpenPath = true; await openFile2(pick) }
             }
           } catch {}
         }
@@ -9643,9 +9600,10 @@ function bindEvents() {
             tabsMod = await import('./tabs/integration')
             await timedStep('标签系统初始化', () => tabsMod.initTabSystem({ restoreSession: false }))
           } catch {}
+          const drafts = tabsMod?.readSessionRawWithMigration()
           const { paths, active } = await timedStep('挑选启动打开文件集', () => pickRecentSetToOpen())
-          if (paths.length) await timedStep('批量打开最近文件为标签', () => openRecentSetAsTabs(paths, active))
-          try { if (tabsMod) await timedStep('抢救会话未保存草稿', () => tabsMod.restoreDirtyDraftsFromSession()) } catch {}
+          if (paths.length) await timedStep('批量打开最近文件为标签', () => openRecentSetAsTabs(paths, active, true))
+          try { if (tabsMod) await timedStep('抢救会话未保存草稿', () => tabsMod.restoreDirtyDraftsFromSession(drafts)) } catch {}
           if (active) {
             try { if (tabsMod) await tabsMod.activateTabByPathIfOpen(active) } catch {}
           }
@@ -9661,14 +9619,28 @@ function bindEvents() {
       }
     }
 
+    performance.mark('flymd-session-restored')
+    if (_renderPreviewTimer !== null && (mode as Mode) === 'preview' && !wysiwyg) {
+      window.clearTimeout(_renderPreviewTimer)
+      _renderPreviewTimer = null
+      await renderPreview()
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      performance.mark('flymd-document-visible')
+      performance.mark('flymd-interactive')
+    }))
     // 尝试加载最近文件（可能失败）
     try {
-      void renderRecentPanel(false)
+      if (!currentFilePath) void renderRecentPanel(false)
     } catch (e) {
       console.warn('最近文件面板加载失败:', e)
     }
 
-    setTimeout(() => { try { editor.focus() } catch {}; try { logInfo('打点:可输入') } catch {} }, 0)
+    setTimeout(() => {
+      try { editor.focus() } catch {}
+      performance.mark('flymd-editor-ready')
+      logInfo('打点:可输入')
+    }, 0)
     // 可交互后预热常用动态模块（不阻塞首屏）
     try {
       const ric: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 200))
@@ -9683,6 +9655,7 @@ function bindEvents() {
             modules.push(import('./modes/cm6ModeHost'), import('./modes/cm6LivePreview'))
           }
           await Promise.allSettled(modules)
+          performance.mark('flymd-preload-ready')
         } catch {}
       })
     } catch {}
@@ -9734,6 +9707,7 @@ function bindEvents() {
       console.error('[WYSIWYG] 检查默认所见模式设置失败:', e)
     }
 
+    performance.mark('flymd-background-scheduled')
     // 延迟更新检查到空闲时间（原本是 5 秒后）
     const ricUpdate: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 5000))
     ricUpdate(() => {

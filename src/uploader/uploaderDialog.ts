@@ -31,7 +31,7 @@ export async function testUploaderConnectivity(endpoint: string): Promise<{ ok: 
     try { u = new URL(ep) } catch { return { ok: false, status: 0, note: 'Endpoint 非法 URL' } }
     const origin = u.origin
     try {
-      const mod: any = await import('@tauri-apps/plugin-http')
+      const mod: any = await import('../core/policyHttp')
       if (mod && typeof mod.fetch === 'function') {
         const r = await mod.fetch(origin, { method: 'HEAD' })
         const ok = r && (r.ok === true || (typeof r.status === 'number' && r.status >= 200 && r.status < 500))

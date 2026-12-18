@@ -49,7 +49,7 @@ export function createNetworkProxyFetchShim(deps: NetworkProxyDeps = {}): Networ
   const storage = deps.storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
   const importHttp = deps.importHttp ?? (async () => {
     try {
-      const mod: any = await import('@tauri-apps/plugin-http')
+      const mod: any = await import('../core/policyHttp')
       return mod
     } catch {
       return null

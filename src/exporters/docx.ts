@@ -59,7 +59,7 @@ async function readLocalAsDataUrl(absPath: string): Promise<string> {
 async function fetchRemoteAsDataUrl(url: string): Promise<string> {
   // 1) 优先使用 Tauri v2 http 插件（不受浏览器 CORS 限制）
   try {
-    const mod: any = await import('@tauri-apps/plugin-http')
+    const mod: any = await import('../core/policyHttp')
     if (mod?.fetch) {
       const resp = await mod.fetch(url, {
         method: 'GET',

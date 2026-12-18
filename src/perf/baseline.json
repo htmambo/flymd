@@ -8,7 +8,9 @@
     "markdownBlockModel50k": 288.3,
     "preprocessMarkdownCore50k": 31.6,
     "virtualPreviewSanitize300": 41.5,
+    "virtualPreviewDOMPurify800": 29.5,
     "quickSearch5000x4": 1.5
   },
+  "virtualPreviewDOMPurify800Source": "macOS x64, Node 24.15.0, jsdom, 2026-12-18, 36 mounted blocks",
   "multiplier": 3
 }

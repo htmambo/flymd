@@ -1328,7 +1328,7 @@ export async function setWebdavSyncConfigForLibrary(libIdInput: string, next: Pa
 
 // 轻量 HTTP 客户端（优先使用 tauri plugin-http，回退到 fetch）
 async function getHttpClient(): Promise<{ fetch: any; ResponseType?: any; Body?: any } | null> {
-  try { const mod: any = await import('@tauri-apps/plugin-http'); if (typeof mod?.fetch === 'function') return { fetch: mod.fetch, ResponseType: mod.ResponseType, Body: mod.Body } } catch {}
+  try { const mod: any = await import('../core/policyHttp'); if (typeof mod?.fetch === 'function') return { fetch: mod.fetch, ResponseType: mod.ResponseType, Body: mod.Body } } catch {}
   try { return { fetch: (input: string, init: any) => fetch(input, init) } as any } catch { return null }
 }
 

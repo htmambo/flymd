@@ -10,6 +10,21 @@ beforeEach(() => {
 })
 
 describe('Cm6Editor', () => {
+  it('多处编辑与切换行尾后的撤销都同步到文本镜像', () => {
+    const editor = new Cm6Editor({ parent, document: 'a\r\nb\r\nc', onChange: vi.fn() })
+    const view = (editor as any).view
+    view.dispatch({ changes: [{ from: 1, insert: '\r\nx' }, { from: 2, to: 4, insert: 'y' }] })
+    expect(editor.getDoc()).toBe('a\r\nx\r\nyc')
+    expect(editor.getDoc()).toBe(view.state.sliceDoc())
+    editor.replaceDocument('甲\n乙')
+    view.dispatch({ changes: { from: 2, insert: '丙\n' } })
+    expect(editor.getDoc()).toBe('甲\n丙\n乙')
+    expect(editor.getDoc()).toBe(view.state.sliceDoc())
+    expect(editor.undo()).toBe(true)
+    expect(editor.getDoc()).toBe('甲\n乙')
+    editor.destroy()
+  })
+
   it('用户编辑在 update 返回前同步完整文本并保留选择', () => {
     const changes: Cm6Change[] = []
     const editor = new Cm6Editor({ parent, document: 'hello', onChange: change => changes.push(change) })

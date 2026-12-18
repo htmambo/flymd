@@ -128,8 +128,7 @@ describe('远端安装必须存在可校验摘要', () => {
   })
 
   it('内置扩展式的"无钉死摘要 + manifest 声明 integrity"安装仍成功', async () => {
-    // coreExtensions.ts 用 installPluginFromGitCore(url, undefined) 安装 ai-assistant：
-    // 它没有索引钉死值，靠 manifest 自声明的 integrity 校验——这条路径不能被误伤。
+    // 直接通过 URL 安装时仍支持 manifest 提供的 integrity。
     route({
       id: 'ai-assistant',
       main: 'main.js',

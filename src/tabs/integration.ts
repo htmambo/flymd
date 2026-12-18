@@ -207,18 +207,13 @@ async function confirmTabClose(tab: TabDocument): Promise<boolean> {
 
   if (result === 'save') {
     // 切换到该标签并保存
-    await tabManager.switchToTab(tab.id)
+    if (!await tabManager.switchToTab(tab.id) || tabManager.getActiveTab() !== tab) return false
     const flymd = getFlymd()
-    if (flymd.flymdSaveFile) {
-      await flymd.flymdSaveFile()
-      // 必须核对保存是否真的成功。saveFile / saveAs 失败时都不会抛错：
-      // saveFile 的 catch 只调 showError 就结束，saveAs 在用户取消路径选择时
-      // 直接 return，两者都正常 resolve。少了这一步，「保存并关闭」会在磁盘写
-      // 失败（磁盘满 / 权限 / 只读）或另存为被取消的情况下照常关闭标签，
-      // 把未保存内容直接丢掉。
-      tabManager.syncActiveTabState()
-      if (tabManager.findTabById(tab.id)?.dirty) return false
-    }
+    if (typeof flymd.flymdSaveFile !== 'function') return false
+    await flymd.flymdSaveFile()
+    // 对话框取消或磁盘写入失败时 saveFile 也会正常返回，须核对脏标记。
+    tabManager.syncActiveTabState()
+    if (tabManager.findTabById(tab.id)?.dirty) return false
   }
 
   // 'save' 且确认保存成功，或 'discard'
@@ -243,7 +238,7 @@ async function saveAllDirtyTabsForExit(): Promise<boolean> {
     if (!tab || !tab.dirty) continue
 
     const switched = await tabManager.switchToTab(tab.id)
-    if (!switched) return false
+    if (!switched || tabManager.getActiveTab() !== tab) return false
 
     await saveFile()
     tabManager.syncActiveTabState()
@@ -306,37 +301,6 @@ function collectDirtyTabs(): TabDocument[] {
  */
 function countDirtyTabs(): number {
   return collectDirtyTabs().length
-}
-
-/**
- * 退出前：保存所有未保存标签。
- * 策略与单标签关闭一致——逐个 switchToTab 后调用挂钩的 flymdSaveFile（无路径时其内部走另存为）。
- * 返回 true 表示全部已保存；false 表示中途失败或用户在"另存为"对话框取消（此时不应退出）。
- */
-async function saveAllDirtyTabs(): Promise<boolean> {
-  const flymd = getFlymd()
-  const dirtyTabs = collectDirtyTabs()
-  if (dirtyTabs.length === 0) return true
-
-  // 切换标签期间暂停同步，避免 restoreTabState 触发误判
-  pauseDirtySyncFor(5000)
-
-  for (const tab of dirtyTabs) {
-    try {
-      // 切到该标签：编辑器载入它的内容、currentFilePath 指向它
-      await tabManager.switchToTab(tab.id)
-      if (typeof flymd.flymdSaveFile === 'function') {
-        await flymd.flymdSaveFile()
-      }
-      // 仍为脏：通常是无路径标签在"另存为"里被取消，或保存失败 → 中止退出，避免丢数据
-      const after = tabManager.findTabById(tab.id)
-      if (after && after.dirty) return false
-    } catch (e) {
-      console.error('[Tabs] 退出前保存标签失败:', e)
-      return false
-    }
-  }
-  return true
 }
 
 // ---- 会话保存/恢复 ----
@@ -414,7 +378,7 @@ export async function activateTabByPathIfOpen(filePath: string): Promise<boolean
 
 // 读取当前窗口/库的会话 raw（含老 key 与无库段 key 的一次性迁移）。
 // 恢复完整会话与"仅抢救草稿"两个入口共用，保证迁移逻辑不遗漏。
-function readSessionRawWithMigration(): string | null {
+export function readSessionRawWithMigration(): string | null {
   try {
     const key = getSessionStorageKey()
     let raw = localStorage.getItem(key)
@@ -477,19 +441,19 @@ async function restoreTabSession(): Promise<void> {
  * - 无路径（未命名草稿）：新建未命名标签恢复内容与脏标记。
  * 不切换激活标签（激活权归 currentFile）。返回抢救成功的标签数。
  */
-export async function restoreDirtyDraftsFromSession(): Promise<number> {
+export async function restoreDirtyDraftsFromSession(raw = readSessionRawWithMigration()): Promise<number> {
   if (!initialized) return 0
   let rescued = 0
   try {
-    const raw = readSessionRawWithMigration()
     if (!raw) return 0
     const state = JSON.parse(raw)
     const savedTabs = Array.isArray(state?.tabs) ? state.tabs : []
     for (const saved of savedTabs) {
       try {
         if (!saved || !saved.dirty) continue
-        const content = typeof saved.content === 'string' ? saved.content : ''
-        if (!content.trim()) continue
+        if (typeof saved.content !== 'string') continue
+        const content = saved.content
+        if (!saved.filePath && !content) continue
         const filePath = typeof saved.filePath === 'string' ? saved.filePath : ''
         // Office 二进制文档（doc/docx）：编辑器里的"草稿内容"只可能是误读的二进制
         // （历史上 docx 曾被当纯文本读入），回填即乱码。跳过让正常打开管线走 Word 预览转换。
@@ -508,7 +472,7 @@ export async function restoreDirtyDraftsFromSession(): Promise<number> {
             continue
           }
           const { tab } = tabManager.openFile(filePath, content)
-          tab.dirty = true
+          await tabManager.applyTabState(tab.id, { content, dirty: true })
         } else {
           const tab = tabManager.createNewTab()
           await tabManager.applyTabState(tab.id, { content, dirty: true })
@@ -702,14 +666,12 @@ async function doInitTabSystem(restoreSession: boolean): Promise<void> {
   // 挂钩关键操作
   hookOpenFile()
   hookNewFile()
-  hookSaveFile()
-  hookFileSavedEvent()
   hookKeyboardShortcuts()
   exposeExitHooks()
 
   // 退出前"保存所有未保存标签"能力：供 main.ts 的窗口关闭流程调用
   ;(window as any).flymdCountDirtyTabs = countDirtyTabs
-  ;(window as any).flymdSaveAllDirtyTabs = saveAllDirtyTabs
+  ;(window as any).flymdSaveAllDirtyTabs = saveAllDirtyTabsForExit
   ;(window as any).flymdSaveTabSession = saveTabSession
   // 退出流程开始时停止会话自动保存（避免 destroy 过程中 timer 再触发一次 save）
   ;(window as any).flymdStopTabSessionAutoSave = stopSessionAutoSave
@@ -1013,7 +975,7 @@ function hookOpenFile(): void {
   // 保存原始函数，供 reloadFile 使用（绕过钩子）
   flymd.flymdOpenFileOriginal = originalOpenFile
 
-  flymd.flymdOpenFile = async (preset?: unknown) => {
+  flymd.flymdOpenFile = async (preset?: unknown, opts?: { quiet?: boolean }) => {
     const currentTab = tabManager.getActiveTab()
     const beforePath = flymd.flymdGetCurrentFilePath?.()
     const beforeTabId = tabManager.getActiveTabId?.() ?? currentTab?.id ?? null
@@ -1056,7 +1018,7 @@ function hookOpenFile(): void {
     // 调用原始打开逻辑（标记为内部调用，避免 openFile2 反向再代理回 flymdOpenFile 造成递归）
     try {
       flymd.__flymdOpenFileInternal = true
-      await originalOpenFile(preset)
+      await originalOpenFile(preset, opts)
     } finally {
       try { flymd.__flymdOpenFileInternal = false } catch {}
     }
@@ -1145,59 +1107,6 @@ function hookNewFile(): void {
 }
 
 /**
- * 挂钩保存文件操作
- */
-function hookSaveFile(): void {
-  const flymd = getFlymd()
-  const originalSaveFile = flymd.flymdSaveFile
-
-  if (!originalSaveFile) {
-    console.warn('[Tabs] flymdSaveFile not found, save file hook not applied')
-    return
-  }
-
-  flymd.flymdSaveFile = async () => {
-    await originalSaveFile()
-
-    // 保存后更新标签状态
-    const tab = tabManager.getActiveTab()
-    if (tab) {
-      // 可能路径变了（另存为）
-      const newPath = flymd.flymdGetCurrentFilePath?.()
-      if (newPath && newPath !== tab.filePath) {
-        tabManager.updateCurrentTabPath(newPath)
-      }
-      // 仅在 main.ts 侧确认未再处于 dirty 时才标记为已保存。
-      // originalSaveFile 失败时不抛错（catch 只 showError），无条件调用
-      // markCurrentTabSaved 会让标签显示为「已保存」而磁盘上并没有新内容，
-      // 同时 main.ts 的 dirty 仍为 true —— 两边状态就此分叉：脏点消失、
-      // 用户失去视觉信号，且 saveAllDirtyTabs 依赖的 after.dirty 守卫失效。
-      const stillDirty = (flymd.flymdIsDirty as (() => boolean) | undefined)?.()
-      if (stillDirty !== true) {
-        tabManager.markCurrentTabSaved()
-      }
-    }
-  }
-}
-
-/**
- * 监听文件保存事件
- */
-function hookFileSavedEvent(): void {
-  window.addEventListener('flymd-file-saved', () => {
-    const flymd = getFlymd()
-    const tab = tabManager.getActiveTab()
-    if (tab) {
-      const newPath = flymd.flymdGetCurrentFilePath?.()
-      if (newPath && newPath !== tab.filePath) {
-        tabManager.updateCurrentTabPath(newPath)
-      }
-      tabManager.markCurrentTabSaved()
-    }
-  })
-}
-
-/**
  * 挂钩键盘快捷键
  */
 function hookKeyboardShortcuts(): void {
@@ -1231,10 +1140,8 @@ function hookKeyboardShortcuts(): void {
       const currentTab = tabManager.getActiveTab()
       if (!currentTab) return
 
-      const confirmed = await confirmTabClose(currentTab)
-      if (!confirmed) return
-
-      await tabManager.closeTab(currentTab.id)
+      tabManager.syncActiveTabState()
+      await tabManager.closeTab(currentTab.id, () => confirmTabClose(currentTab))
       return
     }
 

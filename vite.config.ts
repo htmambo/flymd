@@ -6,7 +6,7 @@ const DEV_CSP = [
   "img-src 'self' https: http: asset: blob: data:",
   "style-src 'self' 'unsafe-inline' blob:",
   "font-src 'self' data:",
-  "script-src 'self' http: https: 'unsafe-eval' 'wasm-unsafe-eval'",
+  "script-src 'self' blob: http: https: 'unsafe-eval' 'wasm-unsafe-eval'",
   "worker-src 'self' blob:",
   "connect-src 'self' ipc: http: https: ws: http://ipc.localhost",
   "object-src 'none'",
@@ -15,6 +15,8 @@ const DEV_CSP = [
 ].join('; ')
 
 export default defineConfig(({ mode }) => ({
+  worker: { format: 'es' },
+  define: { 'import.meta.env.FLYMD_SIGNED': JSON.stringify(mode === 'production' && !!process.env.FLYMD_DISTRIBUTION_KEYS?.trim()) },
   base: './',
   // 测试：默认仍用 node 环境，DOM 测试继续在文件顶部写 // @vitest-environment jsdom
   // （与既有 31 个 DOM 测试文件一致）。setupFiles 无条件生效，负责修复 Node 22+
@@ -77,6 +79,7 @@ export default defineConfig(({ mode }) => ({
     // 单独 PR 处理 mermaid 拆分或评估是否值得保留为单一 chunk。
     chunkSizeWarningLimit: 1000,
     rollupOptions: {
+      input: ['index.html', 'plugin-runner.html'],
       output: {
         // 优化的代码分割策略。
         // 用 rolldown 的 codeSplitting.groups（manualChunks 的替代，显式优先级）。

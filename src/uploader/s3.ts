@@ -15,7 +15,7 @@ function isTauriRuntime(): boolean {
 
 async function tryPluginHttp(): Promise<{ fetch?: any; Body?: any } | null> {
   try {
-    const mod: any = await import('@tauri-apps/plugin-http')
+    const mod: any = await import('../core/policyHttp')
     if (mod && typeof mod.fetch === 'function' && mod.Body) return { fetch: mod.fetch, Body: mod.Body }
     return null
   } catch { return null }

@@ -69,6 +69,7 @@ export interface OpenFileWatcher {
   unregisterByPath(filePath: string): void
   markSelfWrite(filePath: string): void
   beginSelfWrite(filePath: string): void
+  abortSelfWrite(filePath: string): void
   finishSelfWrite(filePath: string): void
   revalidate(filePath: string): Promise<RevalidateResult>
   setEnabled(on: boolean): void
@@ -490,6 +491,14 @@ export function createOpenFileWatcher(deps: OpenFileWatcherDeps = {}): OpenFileW
     logger.debug('[openFileWatcher] beginSelfWrite', { filePath: e.originalPath })
   }
 
+  // 写入失败时保留原快照，复检写入期间被抑制的外部变更。
+  function abortSelfWrite(filePath: string): void {
+    const entry = entriesByPath.get(normalizePath(filePath))
+    if (!entry) return
+    entry.suppressUntil = 0
+    if (enabled && enabledFn()) void checkChange(entry)
+  }
+
   /**
    * 自写入完成:在 write 之后调用,刷新 snapshot 到最新。
    * 配套 beginSelfWrite 使用。
@@ -573,6 +582,7 @@ export function createOpenFileWatcher(deps: OpenFileWatcherDeps = {}): OpenFileW
     unregisterByPath,
     markSelfWrite,
     beginSelfWrite,
+    abortSelfWrite,
     finishSelfWrite,
     revalidate,
     setEnabled,

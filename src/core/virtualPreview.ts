@@ -37,6 +37,7 @@ export class VirtualPreview {
   private footnoteRoot: HTMLElement | null = null
   private heights: number[] = []
   private prefix: number[] = [0]
+  private readonly rendered = new WeakMap<HTMLElement, { generation: number; html: string }>()
   // 已提交到 DOM 的块区间；滚动未跨越块边界时据此跳过整段重建
   private lastRange: { start: number; end: number } | null = null
   private generation = 0
@@ -99,14 +100,19 @@ export class VirtualPreview {
     }
   }
 
-  async setDocument(model: MarkdownBlockModel): Promise<boolean> {
+  private documentId = ''
+
+  async setDocument(model: MarkdownBlockModel, documentId = ''): Promise<boolean> {
+    const sameFile = this.documentId === documentId
+    this.documentId = documentId
     // 完全同文（例如重复渲染请求）：沿用原快速路径，render 会因 lastRange 相同而跳过
-    if (this.model?.source === model.source && this.root?.isConnected) {
+    if (sameFile && this.model?.source === model.source && this.model.originalSource === model.originalSource && this.root?.isConnected) {
       await this.render()
       return true
     }
     const generation = ++this.generation
-    const prev = this.model
+    this.footnoteRoot = null
+    const prev = sameFile ? this.model : null
     // 同一文档的小编辑：保留 shell 与已挂载 DOM，让 render() 按 block key
     // 只重建变化的块。销毁 shell 会让 mermaid/KaTeX/图片全部重新加载。
     const sameDoc = !!prev && this.root?.isConnected === true && this.hasOverlappingKeys(prev, model)
@@ -114,6 +120,8 @@ export class VirtualPreview {
       ? new Map(prev.blocks.map((block, i) => [block.key, this.heights[i] || block.estimatedHeight]))
       : null
     this.model = model
+    this.lowerSource = ''
+    this.lowerSourceFor = ''
     // 复用块保留已测得的高度（比 estimatedHeight 精确），避免编辑时前缀和跳变
     this.heights = model.blocks.map(block => prevHeights?.get(block.key) ?? block.estimatedHeight)
     this.rebuildPrefix()
@@ -256,7 +264,11 @@ export class VirtualPreview {
     for (let i = range.start; i < range.end; i++) {
       const block = model.blocks[i]
       const reused = existing.get(block.key)
-      if (reused) {
+      const previous = reused && this.rendered.get(reused)
+      // 跨版本复用前只比较挂载区的 HTML，覆盖块哈希碰撞及跨块引用变化。
+      if (reused && previous && (previous.generation === generation ||
+        (!block.oversized && previous.html === renderMarkdownBlock(model, block, this.deps.md)))) {
+        previous.generation = generation
         // 复用块时同步新模型的元数据：索引可能随插入/删除变化，
         // measureMounted / 滚动定位 / 任务勾选都依赖这些 dataset。
         reused.dataset.blockIndex = String(block.index)
@@ -287,7 +299,11 @@ export class VirtualPreview {
     for (let start = 0; start < pending.length; start += SANITIZE_BATCH_SIZE) {
       const batch = pending.slice(start, start + SANITIZE_BATCH_SIZE)
       const htmls = await Promise.all(
-        batch.map(item => this.deps.sanitize(renderMarkdownBlock(model, item.block, this.deps.md))),
+        batch.map(({ wrapper, block }) => {
+          const html = renderMarkdownBlock(model, block, this.deps.md)
+          this.rendered.set(wrapper, { generation, html })
+          return this.deps.sanitize(html)
+        }),
       )
       if (generation !== this.generation || seq !== this.renderSeq) return
       for (let k = 0; k < batch.length; k++) {
@@ -304,6 +320,10 @@ export class VirtualPreview {
     }
 
     if (generation !== this.generation || seq !== this.renderSeq) return
+    const keep = new Set(wrappers)
+    for (const wrapper of existing.values()) {
+      if (!keep.has(wrapper)) this.resizeObserver?.unobserve(wrapper)
+    }
     content.replaceChildren(...wrappers)
     this.lastRange = range
     this.topSpacer!.style.height = `${this.prefix[range.start] || 0}px`

@@ -488,13 +488,9 @@ export class TabBar {
     const tab = this.tabManager.findTabById(tabId)
     if (!tab) return false
 
-    // 如果有未保存内容，先确认
-    if (tab.dirty && this.onBeforeClose) {
-      const confirmed = await this.onBeforeClose(tab)
-      if (!confirmed) return false
-    }
-
-    return await this.tabManager.closeTab(tabId)
+    this.tabManager.syncActiveTabState()
+    const confirm = this.onBeforeClose
+    return this.tabManager.closeTab(tabId, confirm && (() => confirm(tab)))
   }
 
   /**

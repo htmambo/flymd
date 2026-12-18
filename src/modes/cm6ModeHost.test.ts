@@ -14,6 +14,14 @@ beforeEach(() => {
 })
 
 describe('Cm6ModeHost', () => {
+  it('切换标签时保留先写入的目标文本', async () => {
+    textarea.value = 'A'
+    const host = await Cm6ModeHost.create({ container, editor: textarea })
+    textarea.value = 'B'
+    expect(host.destroy().text).toBe('B')
+    expect(textarea.value).toBe('B')
+  })
+
   it('用户编辑同步到 textarea 并复用现有 input 副作用', async () => {
     textarea.value = 'before'
     const host = await Cm6ModeHost.create({ container, editor: textarea })

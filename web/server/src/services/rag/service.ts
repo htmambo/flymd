@@ -13,7 +13,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { env } from "../../config/env.js";
-import { cosineScoreAt, fnv1aHex, type RagHit, type RagChunk } from "./pure.js";
+import { rankIndex } from "./rank.js";
+import { fnv1aHex, type RagHit, type RagChunk } from "./pure.js";
 import { validateBaseUrlWithDns, validateBaseUrl as validateBaseUrlSync } from "./ssrf.js";
 import { safeFetch } from "../../utils/safeFetch.js";
 
@@ -138,7 +139,20 @@ export function getIndexDir(libraryRoot: string): string {
   return path.join(libraryRoot, ".flymd", "rag-index", libId);
 }
 
+async function indexVersion(paths: string[]): Promise<string | null> {
+  try {
+    const stats = await Promise.all(paths.map(file => fs.stat(file, { bigint: true })));
+    return stats.map(s => [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(":")).join("/");
+  } catch {
+    return null;
+  }
+}
+
 export class FileIndexReader implements IndexReader {
+  private cache = new Map<string, { version: string; data: RagIndex; cost: number }>();
+  private pending = new Map<string, Promise<RagIndex | null>>();
+  private budget = 128 * 1024 * 1024;
+
   async load(libraryRoot: string): Promise<RagIndex | null> {
     if (!libraryRoot) return null;
     // 路径规范化:解析 `..` / `.` / 重复斜杠
@@ -151,6 +165,27 @@ export class FileIndexReader implements IndexReader {
     const metaPath = path.join(dir, "meta.json");
     const vecPath = path.join(dir, "vectors.f32");
 
+    const version = await indexVersion([metaPath, vecPath]);
+    const cached = this.cache.get(normRoot);
+    if (cached && cached.version === version) {
+      this.cache.delete(normRoot);
+      this.cache.set(normRoot, cached);
+      return cached.data;
+    }
+    this.cache.delete(normRoot);
+    const key = JSON.stringify([normRoot, version]);
+    const task = this.pending.get(key);
+    if (task) return task;
+    const read = this.readIndex(normRoot, metaPath, vecPath, version);
+    this.pending.set(key, read);
+    try {
+      return await read;
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  private async readIndex(root: string, metaPath: string, vecPath: string, version: string | null): Promise<RagIndex | null> {
     let metaRaw: string;
     try {
       metaRaw = await fs.readFile(metaPath, "utf-8");
@@ -175,11 +210,9 @@ export class FileIndexReader implements IndexReader {
     if (vecBytes.byteLength % 4 !== 0) {
       throw new Error("vectors.f32 长度不是 4 的倍数(损坏)");
     }
-    const ab = vecBytes.buffer.slice(
-      vecBytes.byteOffset,
-      vecBytes.byteOffset + vecBytes.byteLength,
-    );
-    const vectors = new Float32Array(ab);
+    const storage = new SharedArrayBuffer(vecBytes.byteLength);
+    new Uint8Array(storage).set(vecBytes);
+    const vectors = new Float32Array(storage);
     const expected = (Object.keys(meta.chunks).length) * meta.dims;
     if (vectors.length !== expected) {
       // 维度自检:total vectors 必须是 dims * chunks 整数倍
@@ -190,7 +223,22 @@ export class FileIndexReader implements IndexReader {
       }
     }
 
-    return { meta, vectors };
+    if (!version || version !== await indexVersion([metaPath, vecPath])) {
+      throw new Error("检索期间索引发生变化，请重试");
+    }
+    const data = { meta, vectors };
+    const cost = vectors.byteLength + metaRaw.length * 4;
+    if (cost <= this.budget) {
+      this.cache.set(root, { data, cost, version });
+      let total = 0;
+      for (const entry of this.cache.values()) total += entry.cost;
+      for (const [key, entry] of this.cache) {
+        if (total <= this.budget) break;
+        total -= entry.cost;
+        this.cache.delete(key);
+      }
+    }
+    return data;
   }
 }
 
@@ -409,23 +457,11 @@ export class RagService {
       );
     }
 
-    // 3) cosine 扫描
-    let qn = 0;
-    for (let i = 0; i < dims; i++) qn += qVec[i] * qVec[i];
-    const qNorm = Math.sqrt(qn) || 1;
-
-    const items: Array<{ id: string; score: number; chunk: RagChunk }> = [];
-    for (const [id, c] of Object.entries(idx.meta.chunks)) {
-      const off = c && typeof c.vectorOffset === "number" ? c.vectorOffset : -1;
-      if (off < 0) continue;
-      const score = cosineScoreAt(idx.vectors, off, qVec, dims, qNorm);
-      if (score < minScore) continue;
-      items.push({ id, score, chunk: c });
-    }
-    items.sort((a, b) => b.score - a.score);
-
-    // 4) 拼 hit(限 topK)
-    const out: RagHit[] = items.slice(0, topK).map((it) => ({
+    const chunks = Object.entries(idx.meta.chunks);
+    const offsets = Int32Array.from(chunks, ([, c]) => c?.vectorOffset ?? -1);
+    const matches = await rankIndex({ vectors: idx.vectors, offsets, query: qVec, topK, minScore });
+    const items = matches.map(({ index, score }) => ({ id: chunks[index][0], chunk: chunks[index][1], score }));
+    const out: RagHit[] = items.map((it) => ({
       id: it.id,
       score: round4(it.score),
       filePath: path.join(libraryRoot, it.chunk.relativePath || ""),

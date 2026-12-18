@@ -101,4 +101,17 @@ describe('markdownBlocks — 索引与边界', () => {
     expect(cache.get('b')).toBeNull()
     expect(cache.get('a')?.source).toBe('a')
   })
+
+  it('大文档只缓存最新版本，超限时释放模型', async () => {
+    const cache = new MarkdownBlockModelCache()
+    const text = '中'.repeat(180000)
+    for (const version of [text, text + 'b', text + 'c']) {
+      cache.set(version, await createMarkdownBlockModel(version, md))
+    }
+    expect(cache.size).toBe(1)
+    expect(cache.get(text)).toBeNull()
+    const huge = text.repeat(4)
+    cache.set(huge, await createMarkdownBlockModel(huge, md))
+    expect(cache.size).toBe(0)
+  })
 })

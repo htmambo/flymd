@@ -10,6 +10,7 @@ import {
   type InstalledPlugin,
 } from './runtime'
 import { logInfo } from '../core/logger'
+import market from '../../index.json'
 
 // pending  = 从未询问过用户是否同意安装（首次启动态）
 // approved = 用户已明确同意，可以自动安装
@@ -133,9 +134,11 @@ export async function ensureAiAssistantAutoInstall(
       await setCoreExtensionState(store, CORE_AI_EXTENSION_ID, 'approved')
     }
 
+    const expectedSha256 = market.items.find(item => item.id === CORE_AI_EXTENSION_ID)?.install.sha256
+    if (!expectedSha256) throw new Error('缺少 AI 助手扩展摘要')
     const rec = await installPluginFromGitCore(
       CORE_AI_MANIFEST_URL,
-      undefined,
+      { expectedSha256 },
       { appVersion, store },
     )
     await activatePlugin(rec)

@@ -122,15 +122,13 @@ export function createPluginScopedStorage(pluginId: string): PluginScopedStorage
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { appLocalDataDir } from '@tauri-apps/api/path'
 import { getHttpClient } from './runtime'
+import { networkAllowed } from '../core/networkPolicy'
 import type { InstalledPlugin } from './runtime'
 
 // ---- 插件 invoke 命令边界 ----
 // 插件通过 ctx.invoke(cmd, args) 调用 Tauri 命令。原生 invoke 是 raw 暴露。
 //
-// ⚠️ 重要：这里只是“防误用护栏”，**不是安全边界**。插件代码与主窗口同 realm 执行，
-// 可以直接调用 window.__TAURI_INTERNALS__.invoke(...) 绕过本表；真正的隔离需要独立
-// Webview/进程 + capability 拆分（见 docs/security/plugin-invoke-boundary.md）。
-//
+// 仅内置或经用户授权使用兼容模式的扩展共享主窗口。隔离扩展通过消息桥访问白名单方法。
 // 命令分两类，必须覆盖 src-tauri/src/main.rs 的 generate_handler! 全表：
 // - PLUGIN_INVOKE_DENYLIST：应用内部命令，插件一律不可调用（破坏性 / 越权 / 内部实现）。
 // - PLUGIN_INVOKE_PUBLIC_API：插件公开 API，官方内置插件与第三方插件均可能依赖。
@@ -154,6 +152,7 @@ export const PLUGIN_INVOKE_DENYLIST: ReadonlySet<string> = new Set<string>([
   // 破坏性 / 权限提升
   'move_to_trash',
   'write_file_atomic',
+  'write_document_atomic',
   'cleanup_stale_tmp_files',
   'try_lock_file',
   'unlock_file',
@@ -162,6 +161,9 @@ export const PLUGIN_INVOKE_DENYLIST: ReadonlySet<string> = new Set<string>([
   // 整树扫描与全文搜索：性能/隐私敏感，插件应通过宿主 API 而非直接调用
   'scan_dirs_doc_presence',
   'flymd_search_files_content',
+  'cancel_content_search',
+  'set_network_policy',
+  'verify_market',
   // 更新链路：只能由宿主发起，避免插件把应用当作下载/安装原语
   'check_update',
   'download_file',
@@ -956,6 +958,7 @@ export function createPluginHost(
 
   async function activatePlugin(p: InstalledPlugin): Promise<void> {
     if (state.activePlugins.has(p.id)) return
+    if (p.id === 'ai-assistant' && !networkAllowed('onlineAI')) return
     let code: string
     try {
       code = await readPluginMainCode(p)
@@ -971,16 +974,17 @@ export function createPluginHost(
       } catch {}
       throw e
     }
-    // 用 Blob URL 而不是 data: URL 执行插件代码：
-    // 发行版 CSP 的 script-src 只放行 'self' 与 blob:（data: 会扩大注入面），
-    // data: 模块导入会被 CSP 直接阻断，导致所有插件无法激活。
-    // 模块求值完成后立即 revoke，URL 不再可达。
-    const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
-    let mod: any
-    try {
-      mod = await import(/* @vite-ignore */ blobUrl)
-    } finally {
-      try { URL.revokeObjectURL(blobUrl) } catch {}
+    const { bundledCode, grantKey } = await import('./pluginTrust')
+    const digest = normalizeSha256Hex(p.mainSha256) || sha256HexBytes(new TextEncoder().encode(code))
+    const grant = grantKey(p, digest)
+    const isolated = !bundledCode(p, digest) && localStorage.getItem(grant) !== 'compatibility'
+    if (isolated && p.permissions?.length && localStorage.getItem(grant) !== 'isolated') {
+      const consent = await deps.confirmNative(
+        t('ext.isolation.prompt', { name: p.name || p.id, permissions: p.permissions.join(', ') }),
+        t('ext.isolation.title'),
+      )
+      if (!consent) throw new Error('用户取消扩展授权')
+      localStorage.setItem(grant, 'isolated')
     }
     const http = await getHttpClient()
     const pluginAssetsAbs = await resolvePluginInstallAbsolute(safePluginDir(p))
@@ -2851,6 +2855,29 @@ export function createPluginHost(
       },
     }
 
+    if (isolated) {
+      try {
+        const { startIsolatedPlugin } = await import('./isolatedPlugin')
+        const instance = await startIsolatedPlugin(p, code, deps, ctx)
+        state.activePlugins.set(p.id, instance)
+        initPluginsMenu()
+        return
+      } catch (error) {
+        deps.pluginNotice(t('ext.isolation.failed', { name: p.name || p.id }), 'err')
+        throw error
+      }
+    }
+    // 用 Blob URL 而不是 data: URL 执行插件代码：
+    // 发行版 CSP 的 script-src 只放行 'self' 与 blob:（data: 会扩大注入面），
+    // data: 模块导入会被 CSP 直接阻断，导致所有插件无法激活。
+    // 模块求值完成后立即 revoke，URL 不再可达。
+    const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+    let mod: any
+    try {
+      mod = await import(/* @vite-ignore */ blobUrl)
+    } finally {
+      try { URL.revokeObjectURL(blobUrl) } catch {}
+    }
     try {
       ;(window as any).__pluginCtx__ =
         (window as any).__pluginCtx__ || {}

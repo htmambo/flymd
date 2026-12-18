@@ -491,7 +491,7 @@ export async function getHttpClient(): Promise<{
   available?: () => Promise<boolean>
 } | null> {
   try {
-    const mod: any = await import('@tauri-apps/plugin-http')
+    const mod: any = await import('../core/policyHttp')
     const http = {
       fetch: mod?.fetch,
       Body: mod?.Body,

@@ -119,7 +119,9 @@ export class Cm6ModeHost {
     if (this.destroyed) return this.lastSnapshot!
     this.destroyed = true
     window.removeEventListener(SOURCE_LINE_NUMBERS_CHANGED_EVENT, this.onLineNumbersPrefChanged)
-    const pendingSnapshot: Cm6Snapshot | null = this.pendingSync ? {
+    // 切换标签可能先写入新内容，再销毁旧引擎。
+    const hasExternalText = this.pendingSync || this.textarea.value !== this.engine.getDoc()
+    const pendingSnapshot: Cm6Snapshot | null = hasExternalText ? {
       text: this.textarea.value,
       anchor: this.textarea.selectionStart,
       head: this.textarea.selectionEnd,

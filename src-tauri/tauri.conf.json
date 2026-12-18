@@ -97,7 +97,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -107,7 +107,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -117,7 +117,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -127,7 +127,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -137,7 +137,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -147,7 +147,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -157,7 +157,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -167,7 +167,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -177,7 +177,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -187,7 +187,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -197,7 +197,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -207,7 +207,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -217,7 +217,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -227,7 +227,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -237,7 +237,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -247,7 +247,7 @@
                 "$APPLOCALDATA/**",
                 "$APPCONFIG/**",
                 "$CACHE/**",
-                "$TEMP/**"
+                "$TEMP/flymd/**"
               ]
             },
             {
@@ -258,6 +258,11 @@
             },
             "clipboard-manager:allow-write-text"
           ]
+        },
+        {
+          "identifier": "isolated-extension-events",
+          "windows": ["extension-*"],
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:event:allow-emit-to"]
         }
       ]
     },

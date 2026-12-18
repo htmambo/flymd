@@ -1,5 +1,6 @@
 import { NotificationManager } from './uiNotifications'
 import { openInBrowser } from './updateUtils'
+import { networkAllowed } from './networkPolicy'
 
 // 在线公告：从官网 JSON 拉取，右下角通知区域弹出；每条默认只弹一次（按 id 去重）
 // 设计原则：不阻塞启动、失败静默、数据格式容错、已读记录不无限增长
@@ -49,7 +50,7 @@ export function initOnlineAnnouncements(opt?: {
 
 async function runOnlineAnnouncements(opt?: { url?: string }): Promise<void> {
   const url = String(opt?.url || DEFAULT_URL).trim()
-  if (!url) return
+  if (!url || !networkAllowed('announcements')) return
 
   const now = Date.now()
 
@@ -227,7 +228,7 @@ async function fetchJsonSmart(url: string): Promise<any> {
 async function fetchTextSmart(url: string): Promise<string> {
   // 优先使用 tauri plugin-http（绕过 CORS）；失败再回退到 window.fetch
   try {
-    const mod: any = await import('@tauri-apps/plugin-http')
+    const mod: any = await import('./policyHttp')
     if (typeof mod?.fetch === 'function') {
       const resp = await pluginHttpFetchWithTimeout(mod.fetch, url, {
         method: 'GET',

@@ -112,7 +112,7 @@ describe('并发切换标签的状态隔离', () => {
 
     // 现在才放行 A —— 它会在 B 完全结束之后才继续执行
     releaseFirstToggle()
-    await pA
+    expect(await pA).toBe(false)
     flushRaf()
 
     expect(tm.getActiveTab()?.id).toBe('tab-b')
@@ -121,8 +121,16 @@ describe('并发切换标签的状态隔离', () => {
     expect(tm.findTabById('tab-b')!.dirty).toBe(true)
   })
 
-  // 注：这里原本还有一个「过期 rAF 不得覆盖状态」的用例，但它并不成立 ——
-  // 手动丢弃/保留 A 的回调都无法区分对错：flush 按入队顺序执行，A 的回调先于 B，
-  // 最终值始终是 B 写入的那个。真正能暴露该竞态的是上面那个交错用例，
-  // 因为只有它能让「过期」的续行最后落地。故不保留名不副实的用例。
+  it('下一帧恢复光标时保留切换后发生的编辑', async () => {
+    const tm = new TabManager()
+    const { hooks, state, releaseFirstToggle } = makeHooks()
+    tm.init(hooks)
+    await makeTwoTabs(tm)
+    releaseFirstToggle()
+    await tm.switchToTab('tab-a')
+    hooks.setEditorContent('新内容')
+    hooks.setDirty(true)
+    flushRaf()
+    expect(state()).toEqual({ content: '新内容', dirty: true })
+  })
 })

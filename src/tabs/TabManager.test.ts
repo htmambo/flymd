@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest'
+import { queueSave } from '../core/saveCoordinator'
 import { TabManager } from './TabManager'
 import type { TabManagerHooks } from './TabManager'
 
@@ -44,6 +45,103 @@ function makeHooks(over: { dirty?: boolean; content?: string } = {}): TabManager
     reloadFile: async () => {},
   }
 }
+
+describe('非活动标签按需恢复', () => {
+  it('恢复顺序，在首次激活时只读取一次', async () => {
+    const tm = new TabManager()
+    const hooks = makeHooks({ content: '原文' })
+    hooks.setCurrentFilePath('b.md')
+    tm.init(hooks)
+    const load = vi.fn(async (path: string) => path + ' content')
+    for (const [index, path] of ['a.md', 'b.md', 'c.md'].entries()) tm.restoreInactive(path, index, load)
+    expect(tm.getTabs().map(tab => tab.filePath)).toEqual(['a.md', 'b.md', 'c.md'])
+    expect(load).not.toHaveBeenCalled()
+    const [a, b] = tm.getTabs()
+    await tm.switchToTab(a.id)
+    expect(hooks.getEditorContent()).toBe('a.md content')
+    await tm.switchToTab(b.id)
+    expect(hooks.getEditorContent()).toBe('原文')
+    await tm.switchToTab(a.id)
+    expect(load).toHaveBeenCalledTimes(1)
+  })
+
+  it('延迟读取期间打开其他文件，保留先前标签上的空白草稿', async () => {
+    const tm = new TabManager()
+    const hooks = makeHooks()
+    tm.init(hooks)
+    let resolve!: (value: string) => void
+    tm.restoreInactive('a.md', 1, () => new Promise<string>(done => { resolve = done }))
+    const a = tm.getTabs()[1]
+    const switching = tm.switchToTab(a.id)
+    const { tab } = tm.openFile('b.md')
+    await tm.applyTabState(a.id, { content: '', dirty: true })
+    resolve('disk')
+    expect(await switching).toBe(false)
+    expect(tm.getActiveTab()).toBe(tab)
+    await tm.switchToTab(a.id)
+    expect(hooks.getEditorContent()).toBe('')
+    expect(hooks.getDirty()).toBe(true)
+  })
+
+  it('关闭当前标签等待相邻文件时保护新增输入', async () => {
+    const tm = new TabManager()
+    const hooks = makeHooks()
+    tm.init(hooks)
+    tm.restoreInactive('b.md', 1, async () => 'B')
+    const a = tm.getActiveTab()!
+    const closing = tm.closeTab(a.id)
+    hooks.setEditorContent('等待期间的编辑')
+    hooks.setDirty(true)
+    expect(await closing).toBe(false)
+    expect(tm.getActiveTab()).toBe(a)
+    expect(hooks.getEditorContent()).toBe('等待期间的编辑')
+  })
+})
+
+describe('异步保存快照', () => {
+  it('写入期间继续编辑时保留未保存标记，另存为仍更新路径', async () => {
+    const tm = new TabManager()
+    const hooks = makeHooks({ dirty: true, content: 'first' })
+    tm.init(hooks)
+    const writing = queueSave(tm.getActiveTab(), null, 'a.md', 'first', async snapshot => {
+      tm.finishSave(snapshot)
+    })
+    hooks.setEditorContent('second')
+    await writing
+    expect(hooks.getDirty()).toBe(true)
+    expect(tm.getActiveTab()).toMatchObject({ dirty: true, filePath: 'a.md', content: 'second' })
+  })
+
+  it('切换标签后只更新原标签', async () => {
+    const tm = new TabManager()
+    const hooks = makeHooks({ dirty: true, content: 'A' })
+    tm.init(hooks)
+    const owner = tm.getActiveTab()
+    const writing = queueSave(owner, null, 'a.md', 'A', async snapshot => {
+      tm.finishSave(snapshot)
+    })
+    tm.createNewTab()
+    hooks.setEditorContent('B')
+    hooks.setDirty(true)
+    await writing
+    expect(owner).toMatchObject({ dirty: false, filePath: 'a.md' })
+    expect(hooks.getDirty()).toBe(true)
+    expect(hooks.getCurrentFilePath()).toBeNull()
+  })
+
+  it('同路径串行写入，失败后可以重试', async () => {
+    const events: string[] = []
+    const first = queueSave(null, 'a', 'a', '1', async () => {
+      await Promise.resolve()
+      events.push('fail')
+      throw new Error('disk full')
+    })
+    const next = queueSave(null, 'a', 'a', '2', async () => { events.push('done') })
+    await expect(first).rejects.toThrow('disk full')
+    await next
+    expect(events).toEqual(['fail', 'done'])
+  })
+})
 
 describe('TabManager.exportState — discard 语义', () => {
   it('默认（向后兼容）：dirty tab 的 content 与 dirty 标记一并导出', () => {

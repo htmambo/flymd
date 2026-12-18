@@ -32,6 +32,23 @@ beforeEach(() => {
 })
 
 describe('VirtualPreview', () => {
+  it('文首插入空行复用可见节点，重复标题保留独立锚点，改动引用后链接更新', async () => {
+    const source = ['# 章节', '# 章节', '[文档][doc]', '[doc]: https://example.org/old',
+      ...Array.from({ length: 100 }, (_, i) => '正文 ' + i)].join('\n\n')
+    await renderer.setDocument(await createMarkdownBlockModel(source, md), 'a.md')
+    const before = Array.from(host.querySelectorAll('.virtual-block'))
+    await renderer.setDocument(await createMarkdownBlockModel('\n' + source, md), 'a.md')
+    expect(before.length).toBeGreaterThan(10)
+    expect(before.every(node => host.contains(node))).toBe(true)
+    expect(new Set(Array.from(host.querySelectorAll('h1'), node => node.id)).size).toBe(2)
+    expect(before[0].getAttribute('data-original-start')).toBe('1')
+    const revised = await createMarkdownBlockModel(source.replace('/old', '/new'), md)
+    await renderer.setDocument(revised, 'a.md')
+    expect(host.querySelector('a')?.href).toBe('https://example.org/new')
+    await renderer.setDocument(revised, 'b.md')
+    expect(before.some(node => host.contains(node))).toBe(false)
+  })
+
   it('只挂载视口附近块，重复同文渲染不重建内容', async () => {
     const source = Array.from({ length: 100 }, (_, i) => `段落 ${i}`).join('\n\n')
     const model = await createMarkdownBlockModel(source, md)

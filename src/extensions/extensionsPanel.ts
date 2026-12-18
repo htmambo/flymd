@@ -20,7 +20,8 @@ import {
 import { t } from '../i18n'
 import { appendLog } from '../core/logger'
 import { isLikelyLocalPath } from '../core/pathUtils'
-import { normalizeSha256Hex } from '../core/sha256'
+import { bundledCode, grantKey } from './pluginTrust'
+import { sha256Hex, normalizeSha256Hex } from '../core/sha256'
 import { getUploaderRaw } from '../uploader/storeConfig'
 
 // 宿主依赖：通过注入避免与 main.ts 形成循环引用
@@ -51,7 +52,7 @@ export interface ExtensionsPanelHost {
 
 let host: ExtensionsPanelHost | null = null
 
-// 安装前风险确认：扩展以应用权限运行（可读写本机文件、访问网络）。
+// 安装前展示来源及不同运行模式的访问范围。
 // 自动更新走 runtime core，不经过这里，避免每次启动弹窗。
 //
 // 除了风险提示，还要展示**来源**与**钉死的 SHA-256**：
@@ -668,6 +669,26 @@ function renderInstalledExtensions(
     meta.appendChild(name); meta.appendChild(desc)
     const actions = document.createElement('div'); actions.className = 'ext-actions'
 
+    if (host && !bundledCode(p, p.mainSha256 ?? '')) {
+      const compatibility = document.createElement('button')
+      compatibility.className = 'btn'
+      compatibility.textContent = t('ext.runMode')
+      compatibility.addEventListener('click', async () => {
+        try {
+          const { readPluginMainCode } = await import('./pluginHost')
+          const code = await readPluginMainCode(p)
+          const grant = grantKey(p, normalizeSha256Hex(p.mainSha256) || sha256Hex(code))
+          const enable = localStorage.getItem(grant) !== 'compatibility'
+          const message = enable ? t('ext.compatibilityWarning') : t('ext.restoreIsolation')
+          if (!await host!.confirmNative(message, baseName)) return
+          await host!.deactivatePlugin(p.id)
+          if (enable) localStorage.setItem(grant, 'compatibility')
+          else localStorage.removeItem(grant)
+          if (enabledEff) await host!.activatePlugin(p)
+        } catch (error) { host!.showError(t('ext.toggle.fail'), error) }
+      })
+      actions.appendChild(compatibility)
+    }
     if (enabledEff && host) {
       const btnSet = document.createElement('button'); btnSet.className = 'btn'; btnSet.textContent = t('ext.settings')
       btnSet.addEventListener('click', async () => {

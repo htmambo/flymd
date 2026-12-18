@@ -1,6 +1,8 @@
 // 扩展市场相关逻辑（索引获取、排序、缓存）
 // 与宿主解耦：通过依赖注入访问 Store 和 HTTP
 
+import { invoke } from '@tauri-apps/api/core'
+import { networkAllowed } from '../core/networkPolicy'
 import { logInfo } from '../core/logger'
 
 export type InstallableItem = {
@@ -61,7 +63,28 @@ export interface PluginMarketDeps {
   fetchTextSmart(url: string): Promise<string>
 }
 
-const PLUGIN_MARKET_CACHE_VERSION = 2
+const PLUGIN_MARKET_CACHE_VERSION = 3
+const signed = (import.meta as any).env.FLYMD_SIGNED === true
+
+function parseMarket(text: string): InstallableItem[] {
+  const json = JSON.parse(text)
+  let items = (json.items ?? [])
+    .filter((x: any) =>
+      x &&
+      typeof x.id === 'string' &&
+      x.install &&
+      (x.install.type === 'github' || x.install.type === 'manifest') &&
+      typeof x.install.ref === 'string' &&
+      // 明文 HTTP 的安装来源直接过滤：装了也一定会被安装核心拒绝
+      !/^http:\/\//i.test(String(x.install.ref).trim())
+    )
+  // 推荐优先，其次按名称首字母 A-Z 排序（不再依赖 rank）
+  try {
+    items = items.sort(compareInstallableItems)
+  } catch {}
+  items = items.slice(0, 100)
+  return items
+}
 
 export function createPluginMarket(deps: PluginMarketDeps) {
   // 插件市场：获取 GitHub 索引地址（优先级：Store > 环境变量 > 默认）
@@ -78,7 +101,7 @@ export function createPluginMarket(deps: PluginMarketDeps) {
       const u = (import.meta as any)?.env?.FLYMD_PLUGIN_MARKET_URL
       if (typeof u === 'string' && /^https:\/\//i.test(u.trim())) return u.trim()
     } catch {}
-    // 默认索引（占位，仓库可替换为实际地址）
+    if (signed) return 'https://github.com/htmambo/flymd/releases/latest/download/index.json'
     return 'https://raw.githubusercontent.com/htmambo/flymd/main/index.json'
   }
 
@@ -117,7 +140,9 @@ export function createPluginMarket(deps: PluginMarketDeps) {
         if (c && Array.isArray(c.items) && typeof c.ts === 'number' && typeof c.ttl === 'number') {
           const ver = Number.isFinite(c.cacheVersion) ? c.cacheVersion : 0
           if (ver === PLUGIN_MARKET_CACHE_VERSION && now - c.ts < c.ttl) {
-            return c.items as InstallableItem[]
+            if (!signed) return c.items as InstallableItem[]
+            await invoke('verify_market', { text: c.text, signature: c.signature })
+            return parseMarket(c.text)
           }
         }
       }
@@ -125,6 +150,8 @@ export function createPluginMarket(deps: PluginMarketDeps) {
 
     // 2) 远程索引
     try {
+      if (!networkAllowed()) return FALLBACK_INSTALLABLES
+      let signature = ''
       const githubUrl = await getMarketUrl()
       const officialUrl = 'https://flymd.llingfei.com/plugins/index.json'
       const channel = await getMarketChannel()
@@ -154,6 +181,10 @@ export function createPluginMarket(deps: PluginMarketDeps) {
             } catch {}
           }
           if (!t || !String(t).trim()) continue
+          if (signed) {
+            signature = await deps.fetchTextSmart(u + '.sig')
+            await invoke('verify_market', { text: t, signature })
+          }
           text = String(t)
           break
         } catch {
@@ -170,26 +201,14 @@ export function createPluginMarket(deps: PluginMarketDeps) {
       if (text) {
         const json = JSON.parse(text)
         ttlMs = Math.max(10_000, Math.min(24 * 3600_000, (json.ttlSeconds ?? 3600) * 1000))
-        let items = (json.items ?? [])
-          .filter((x: any) =>
-            x &&
-            typeof x.id === 'string' &&
-            x.install &&
-            (x.install.type === 'github' || x.install.type === 'manifest') &&
-            typeof x.install.ref === 'string' &&
-            // 明文 HTTP 的安装来源直接过滤：装了也一定会被安装核心拒绝
-            !/^http:\/\//i.test(String(x.install.ref).trim())
-          )
-        // 推荐优先，其次按名称首字母 A-Z 排序（不再依赖 rank）
-        try {
-          items = items.sort(compareInstallableItems)
-        } catch {}
-        items = items.slice(0, 100)
+        const items = parseMarket(text)
         const store = deps.getStore()
         if (store) {
           try {
             await store.set('pluginMarket:cache', {
               cacheVersion: PLUGIN_MARKET_CACHE_VERSION,
+              text: signed ? text : undefined,
+              signature,
               ts: Date.now(),
               ttl: ttlMs,
               items,
@@ -204,6 +223,7 @@ export function createPluginMarket(deps: PluginMarketDeps) {
 
     // 3) 本地内置文件（如存在）
     try {
+      if (signed) return FALLBACK_INSTALLABLES
       const resp = await fetch('plugin-market.json')
       if (resp && resp.ok) {
         const text = await resp.text()
@@ -227,7 +247,10 @@ export function createPluginMarket(deps: PluginMarketDeps) {
       const now = Date.now()
       if (c && Array.isArray(c.items) && typeof c.ts === 'number' && typeof c.ttl === 'number') {
         const ver = Number.isFinite(c.cacheVersion) ? c.cacheVersion : 0
-        if (ver === PLUGIN_MARKET_CACHE_VERSION && now - c.ts < c.ttl) return true
+        if (ver === PLUGIN_MARKET_CACHE_VERSION && now - c.ts < c.ttl) {
+          if (signed) await invoke('verify_market', { text: c.text, signature: c.signature })
+          return true
+        }
       }
     } catch {}
     return false
