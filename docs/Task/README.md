@@ -55,6 +55,9 @@ docs/Task/
 
 ### Archive (新增 2026-06-26)
 
+- ✅ [2026-12-29-split-worker-preview.md](Archive/2026-12/2026-12-29-split-worker-preview.md) — 分屏虚拟预览、Worker 按需补块、整篇导出快照与超大单块分页同步（2026-12-29）
+- ✅ [2026-12-29-large-document-rendering.md](Archive/2026-12/2026-12-29-large-document-rendering.md) — 大文档渲染优化第一、二阶段，涵盖 CM6、虚拟查找、标题去重、隐藏行号与分屏调度（2026-12-29）
+- ✅ [2026-12-29-markdown-performance-audit.md](Archive/2026-12/2026-12-29-markdown-performance-audit.md) — [桌面性能与长文档 Markdown 渲染评估](../Analysis/MARKDOWN_PERFORMANCE_2026-12-29.md)，含 WKWebView 实测、复现样本和优化优先级（2026-12-29）
 - ✅ [2026-12-05-security-performance-remediation.md](Archive/2026-12/2026-12-05-security-performance-remediation.md) — 安全与性能整改**实施**（2026-12-06，计划经外审 7 轮至 APPROVED 后全自动落地，完成 2026-12-06）
   - **来源**：`docs/Analysis/ARCHITECTURE_SECURITY_PERFORMANCE_AUDIT_2026-12.md`（2026-12-05 全仓审计）的闭环对照表见该报告附录
   - **三条 P0 已复现并修复，PoC 复跑全部由 TRIGGERED 转为 BLOCKED**：① Git `core.attributesFile` filter 旁路 → `-c core.attributesFile=` 中和 + 该来源的 filter 名一并收集 + 删除并行的 `GitHardening::apply()` 命令构造路径；② MCP 排除目录被库内符号链接绕过（可读 `.git/config`、可写入 `.git/`）→ 改按 canonical 相对路径判定；③ 渲染层自选库根读凭据 → 敏感目录清单（单段 9 项 / 多段 2 项，两种模式都生效）+ 恢复时逐条复检；严格模式作为可选纵深防御（`FLYMD_STRICT_FS_SCOPE=1`，默认关闭以兼容存量用户）

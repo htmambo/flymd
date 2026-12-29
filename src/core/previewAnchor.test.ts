@@ -104,6 +104,13 @@ describe('ensurePreviewHeadingIds', () => {
     expect(h2.id).toBe('same-1')
     expect(h3.id).toBe('same-2')
   })
+
+  it('同名标题跳过已有后缀，生成的后缀本身也能作为标题', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<h2>X</h2><h2 id="x-1">标题</h2><h2>x!</h2><h2>x-2</h2><h2>x</h2>'
+    ensurePreviewHeadingIds(root)
+    expect(Array.from(root.children, h => h.id)).toEqual(['x', 'x-1', 'x-2', 'x-2-1', 'x-3'])
+  })
 })
 
 describe('isPreviewHashLink', () => {

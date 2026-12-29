@@ -13,6 +13,7 @@ const SANITIZE_BATCH_SIZE = 20
 export interface VirtualPreviewDeps {
   md: MarkdownIt
   sanitize: (html: string) => string | Promise<string>
+  onDocumentChange?: () => void
   enhance?: (root: HTMLElement, model: MarkdownBlockModel, generation: number) => void | Promise<void>
 }
 
@@ -27,6 +28,25 @@ function closestBlockElement(node: Node | null, root: HTMLElement): HTMLElement 
   return element?.closest<HTMLElement>('[data-block-key]') ?? null
 }
 
+// 程序定位后立即读取视口。普通 scrollTop 赋值会继承 .preview 的平滑滚动。
+function scrollImmediately(element: HTMLElement, top: number): void {
+  const previous = element.style.scrollBehavior
+  element.style.scrollBehavior = 'auto'
+  element.scrollTop = Math.max(0, top)
+  element.style.scrollBehavior = previous
+}
+
+function firstOffsetAtOrAfter(offsets: number[], start: number): number {
+  let low = 0
+  let high = offsets.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (offsets[mid] < start) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
 export class VirtualPreview {
   private model: MarkdownBlockModel | null = null
   private root: HTMLElement | null = null
@@ -38,14 +58,20 @@ export class VirtualPreview {
   private heights: number[] = []
   private prefix: number[] = [0]
   private readonly rendered = new WeakMap<HTMLElement, { generation: number; html: string }>()
+  private readonly showSourceAt = new WeakMap<HTMLElement, (offset: number, length: number) => void>()
   // 已提交到 DOM 的块区间；滚动未跨越块边界时据此跳过整段重建
   private lastRange: { start: number; end: number } | null = null
+  private loading: { start: number; end: number; generation: number; promise: Promise<void> } | null = null
+  private headingIds = new Map<number, string>()
+  private footnoteTail?: MarkdownBlock
   private generation = 0
   private renderSeq = 0
   private raf = 0
   private measureRaf = 0
   private resizeObserver: ResizeObserver | null = null
   private findTerm = ''
+  private findCaseSensitive = false
+  private navigationSeq = 0
   private findIndex = -1
   private findOffsets: number[] = []
   // perf F-1.8：整篇小写副本缓存（仅在 source 变化时重算）
@@ -106,11 +132,13 @@ export class VirtualPreview {
     const sameFile = this.documentId === documentId
     this.documentId = documentId
     // 完全同文（例如重复渲染请求）：沿用原快速路径，render 会因 lastRange 相同而跳过
-    if (sameFile && this.model?.source === model.source && this.model.originalSource === model.originalSource && this.root?.isConnected) {
+    if (sameFile && this.model === model && this.root?.isConnected) {
       await this.render()
-      return true
+      return this.model === model
     }
     const generation = ++this.generation
+    this.resetFind()
+    this.deps.onDocumentChange?.()
     this.footnoteRoot = null
     const prev = sameFile ? this.model : null
     // 同一文档的小编辑：保留 shell 与已挂载 DOM，让 render() 按 block key
@@ -120,14 +148,13 @@ export class VirtualPreview {
       ? new Map(prev.blocks.map((block, i) => [block.key, this.heights[i] || block.estimatedHeight]))
       : null
     this.model = model
+    this.headingIds = new Map(model.headings.map(heading => [heading.blockIndex, heading.id]))
+    this.footnoteTail = model.blocks.find(block => block.footnoteTail)
     this.lowerSource = ''
     this.lowerSourceFor = ''
     // 复用块保留已测得的高度（比 estimatedHeight 精确），避免编辑时前缀和跳变
     this.heights = model.blocks.map(block => prevHeights?.get(block.key) ?? block.estimatedHeight)
     this.rebuildPrefix()
-    this.findTerm = ''
-    this.findIndex = -1
-    this.findOffsets = []
     if (sameDoc) {
       // 强制 render 重新协调：lastRange 相同也会因 block 集合变化而需要更新元数据
       this.lastRange = null
@@ -237,17 +264,35 @@ export class VirtualPreview {
     const content = this.content
     if (!model || !content) return
     const range = this.visibleRange()
-    // 滚动未跨越块边界时，DOM 里已挂载的内容就是目标区间：
-    // 再 replaceChildren 整段重建会让 mermaid 等异步增强从头重来，
-    // 测高在"占位高度 → 图表最终高度"之间反复跳变，锚点校正会把滚动拉回原处。
-    if (this.lastRange && this.lastRange.start === range.start && this.lastRange.end === range.end) return
+    // 回到已挂载区间要废弃尚未提交的旧请求。提交后的脚注增强可继续完成。
+    if (this.lastRange?.start === range.start && this.lastRange.end === range.end) {
+      this.renderSeq++
+      this.loading = null
+      return
+    }
     const generation = this.generation
+    const loading = this.loading
+    if (loading?.generation === generation && loading.start === range.start && loading.end === range.end) {
+      return loading.promise
+    }
     const seq = ++this.renderSeq
+    const promise = this.renderRange(model, content, range, generation, seq)
+    this.loading = { ...range, generation, promise }
+    try { await promise } finally {
+      if (this.loading?.promise === promise) this.loading = null
+    }
+  }
+
+  private async renderRange(model: MarkdownBlockModel, content: HTMLElement, range: { start: number; end: number }, generation: number, seq: number): Promise<void> {
+    if (model.loadBlocks) {
+      const blocks = model.blocks.slice(range.start, range.end)
+      if (this.footnoteTail && !this.footnoteRoot && !blocks.includes(this.footnoteTail)) blocks.push(this.footnoteTail)
+      const loaded = await model.loadBlocks(blocks)
+      if (!loaded || generation !== this.generation || seq !== this.renderSeq) return
+    }
     const anchorIndex = Math.max(0, Math.min(model.blocks.length - 1, range.start))
-    const anchorKey = model.blocks[anchorIndex]?.key
     const leading = this.metaHost?.offsetHeight || 0
     const anchorOffset = this.scroller.scrollTop - leading - (this.prefix[anchorIndex] ?? 0)
-    const headingByBlock = new Map(model.headings.map(heading => [heading.blockIndex, heading]))
     // 区间平移时复用仍在新区间内的块：重建 <img>/<svg> 会让图片与图表重新加载/渲染，
     // 先按占位尺寸排布、加载完再撑高，滚动中就会出现高度跳变（所见模式没有这个问题，
     // 因为它的 DOM 不重建）。复用后只有新进入区间的块需要首次加载。
@@ -274,8 +319,8 @@ export class VirtualPreview {
         reused.dataset.blockIndex = String(block.index)
         reused.dataset.originalStart = String(block.originalStart)
         reused.dataset.originalEnd = String(block.originalEnd)
-        const heading = headingByBlock.get(block.index)
-        if (heading) reused.querySelector('h1,h2,h3,h4,h5,h6')?.setAttribute('id', heading.id)
+        const heading = this.headingIds.get(block.index)
+        if (heading) reused.querySelector('h1,h2,h3,h4,h5,h6')?.setAttribute('id', heading)
         const boxes = Array.from(reused.querySelectorAll<HTMLInputElement>('input.task-list-item-checkbox'))
         boxes.forEach((box, i) => { box.dataset.taskId = String(block.taskStart + i) })
         wrappers.push(reused)
@@ -289,6 +334,7 @@ export class VirtualPreview {
       wrapper.dataset.originalEnd = String(block.originalEnd)
       if (block.oversized) {
         this.mountOversizedBlock(wrapper, block, model)
+        this.rendered.set(wrapper, { generation, html: '' })
       } else {
         pending.push({ wrapper, block })
       }
@@ -309,8 +355,8 @@ export class VirtualPreview {
       for (let k = 0; k < batch.length; k++) {
         const { wrapper, block } = batch[k]
         wrapper.innerHTML = htmls[k]
-        const heading = headingByBlock.get(block.index)
-        if (heading) wrapper.querySelector('h1,h2,h3,h4,h5,h6')?.setAttribute('id', heading.id)
+        const heading = this.headingIds.get(block.index)
+        if (heading) wrapper.querySelector('h1,h2,h3,h4,h5,h6')?.setAttribute('id', heading)
         const boxes = Array.from(wrapper.querySelectorAll<HTMLInputElement>('input.task-list-item-checkbox'))
         boxes.forEach((box, index) => {
           box.type = 'checkbox'
@@ -322,9 +368,16 @@ export class VirtualPreview {
     if (generation !== this.generation || seq !== this.renderSeq) return
     const keep = new Set(wrappers)
     for (const wrapper of existing.values()) {
-      if (!keep.has(wrapper)) this.resizeObserver?.unobserve(wrapper)
+      if (keep.has(wrapper)) continue
+      this.resizeObserver?.unobserve(wrapper)
+      wrapper.remove()
     }
-    content.replaceChildren(...wrappers)
+    // 补挂预加载区时不要摘下仍然可见的节点，否则 WebKit 会丢失原生选区。
+    let cursor = content.firstElementChild
+    for (const wrapper of wrappers) {
+      if (wrapper === cursor) cursor = cursor.nextElementSibling
+      else content.insertBefore(wrapper, cursor)
+    }
     this.lastRange = range
     this.topSpacer!.style.height = `${this.prefix[range.start] || 0}px`
     this.bottomSpacer!.style.height = `${Math.max(0, this.prefix[model.blocks.length] - this.prefix[range.end])}px`
@@ -332,16 +385,18 @@ export class VirtualPreview {
       try { this.resizeObserver?.observe(wrapper) } catch {}
     }
     await this.prepareFootnoteRoot(model, generation)
-    this.measureMounted(anchorKey, anchorOffset)
+    // 同一区间内的滚动只取消尚未提交的渲染，已挂载内容仍需增强。
+    if (generation !== this.generation || this.lastRange !== range) return
+    this.measureMounted(seq === this.renderSeq ? anchorIndex : undefined, anchorOffset)
 
     if (this.deps.enhance) await this.deps.enhance(content, model, generation)
-    if (generation !== this.generation || seq !== this.renderSeq) return
-    this.measureMounted(anchorKey, anchorOffset)
+    if (generation !== this.generation || this.lastRange !== range) return
+    this.measureMounted(seq === this.renderSeq ? anchorIndex : undefined, anchorOffset)
   }
 
   private async prepareFootnoteRoot(model: MarkdownBlockModel, generation: number): Promise<void> {
     if (this.footnoteRoot) return
-    const tail = model.blocks.find(block => block.footnoteTail)
+    const tail = this.footnoteTail
     if (!tail) {
       this.footnoteRoot = null
       return
@@ -353,13 +408,18 @@ export class VirtualPreview {
     this.footnoteRoot = root
   }
 
-  private measureMounted(anchorKey?: string, anchorOffset = 0): void {
+  private measureMounted(anchorIndex?: number, anchorOffset = 0): void {
     if (!this.content || !this.model) return
     let changed = false
-    const wrappers = Array.from(this.content.querySelectorAll<HTMLElement>('[data-block-index]'))
-    for (const wrapper of wrappers) {
+    const wrappers = Array.from(this.content.children) as HTMLElement[]
+    // 相邻块的实际间距包含 Markdown 段落折叠后的外边距，单看 offsetHeight 会漏算。
+    let top = wrappers[0]?.getBoundingClientRect().top
+    for (let i = 0; i < wrappers.length; i++) {
+      const wrapper = wrappers[i]
       const index = Number(wrapper.dataset.blockIndex)
-      const measured = wrapper.offsetHeight || 0
+      const nextTop = wrappers[i + 1]?.getBoundingClientRect().top ?? top + wrapper.offsetHeight
+      const measured = nextTop - top
+      top = nextTop
       if (measured > 0 && Math.abs((this.heights[index] || 0) - measured) > 1) {
         this.heights[index] = measured
         changed = true
@@ -367,15 +427,13 @@ export class VirtualPreview {
     }
     if (!changed) return
     this.rebuildPrefix()
-    const range = this.visibleRange()
+    // 测高后可见区可能已变化，占位高度必须与当前已挂载的区间对应。
+    const range = this.lastRange ?? this.visibleRange()
     if (this.topSpacer) this.topSpacer.style.height = `${this.prefix[range.start] || 0}px`
     if (this.bottomSpacer) this.bottomSpacer.style.height = `${Math.max(0, this.prefix[this.model.blocks.length] - this.prefix[range.end])}px`
-    if (anchorKey && performance.now() - this.lastScrollAt >= 100) {
-      const nextIndex = this.model.blocks.findIndex(block => block.key === anchorKey)
-      if (nextIndex >= 0) {
-        const nextTop = Math.max(0, (this.metaHost?.offsetHeight || 0) + (this.prefix[nextIndex] || 0) + anchorOffset)
-        if (Math.abs(this.scroller.scrollTop - nextTop) > 1) this.scroller.scrollTop = nextTop
-      }
+    if (anchorIndex != null && performance.now() - this.lastScrollAt >= 100) {
+      const nextTop = Math.max(0, (this.metaHost?.offsetHeight || 0) + (this.prefix[anchorIndex] || 0) + anchorOffset)
+      if (Math.abs(this.scroller.scrollTop - nextTop) > 1) scrollImmediately(this.scroller, nextTop)
     }
   }
 
@@ -398,41 +456,81 @@ export class VirtualPreview {
     next.type = 'button'
     next.textContent = '下一段'
     controls.append(prev, next)
-    const update = () => {
-      const start = chunkIndex * OVERSIZED_CHUNK_CHARS
-      pre.textContent = source.slice(start, start + OVERSIZED_CHUNK_CHARS)
+    // 页边界落在代理对中间时，整个字符归到下一页。
+    const boundary = (offset: number) => {
+      const code = source.charCodeAt(offset)
+      return code >= 0xdc00 && code <= 0xdfff ? offset - 1 : offset
+    }
+    let pageStart = -1
+    let pageEnd = -1
+    const update = (matchEnd = 0) => {
+      const start = boundary(chunkIndex * OVERSIZED_CHUNK_CHARS)
+      const end = Math.min(source.length, Math.max(boundary((chunkIndex + 1) * OVERSIZED_CHUNK_CHARS), matchEnd))
+      if (start === pageStart && end === pageEnd) return
+      pageStart = start
+      pageEnd = end
+      // 查找跨页的词时，临时展示到该词的结尾，确保能建立完整选区。
+      pre.dataset.chunkStart = String(start)
+      pre.textContent = source.slice(start, end)
+      wrapper.scrollTop = 0
       label.textContent = `超大块只读查看 · ${chunkIndex + 1}/${chunkCount} · 编辑请使用源码或流畅编辑模式`
       prev.disabled = chunkIndex <= 0
       next.disabled = chunkIndex >= chunkCount - 1
     }
     prev.addEventListener('click', () => { if (chunkIndex > 0) { chunkIndex--; update() } })
     next.addEventListener('click', () => { if (chunkIndex < chunkCount - 1) { chunkIndex++; update() } })
-    ;(wrapper as any).showChunk = (index: number) => {
-      chunkIndex = Math.max(0, Math.min(chunkCount - 1, Math.trunc(index) || 0))
-      update()
-    }
+    this.showSourceAt.set(wrapper, (offset, length) => {
+      chunkIndex = Math.min(chunkCount - 1, Math.floor(offset / OVERSIZED_CHUNK_CHARS))
+      if (chunkIndex + 1 < chunkCount && offset >= boundary((chunkIndex + 1) * OVERSIZED_CHUNK_CHARS)) chunkIndex++
+      update(offset + length)
+      // 查找由选区负责滚动。分屏同步则把原文位置移到块内翻页按钮下方。
+      if (length || !pre.firstChild) return
+      if (offset === 0 || offset >= source.length) {
+        wrapper.scrollTop = offset === 0 ? 0 : wrapper.scrollHeight
+        return
+      }
+      // WebKit 在换行处可能把折叠的 Range 定位到上一行，测量目标字符本身。
+      const range = document.createRange()
+      const start = boundary(offset)
+      const width = source.codePointAt(start)! > 0xffff ? 2 : 1
+      range.setStart(pre.firstChild, start - pageStart)
+      range.setEnd(pre.firstChild, start + width - pageStart)
+      if (range.getBoundingClientRect) {
+        const top = range.getBoundingClientRect().top - wrapper.getBoundingClientRect().top
+        wrapper.scrollTop += top - controls.offsetHeight - wrapper.clientTop
+      }
+    })
     wrapper.append(label, controls, pre)
     update()
   }
 
   async scrollToBlock(index: number, withinBlock = 0): Promise<HTMLElement | null> {
+    return this.jumpToBlock(index, withinBlock, ++this.navigationSeq)
+  }
+
+  private async jumpToBlock(index: number, withinBlock: number, request: number, match?: { offset: number; length: number }): Promise<HTMLElement | null> {
     const model = this.model
     if (!model || !model.blocks.length) return null
     const safe = Math.max(0, Math.min(model.blocks.length - 1, index))
+    const block = model.blocks[safe]
+    const outerOffset = block.oversized ? 0 : withinBlock
     const leading = this.metaHost?.offsetHeight || 0
-    this.scroller.scrollTop = Math.max(0, leading + (this.prefix[safe] || 0) + withinBlock)
+    scrollImmediately(this.scroller, leading + (this.prefix[safe] || 0) + outerOffset)
     await this.render()
+    if (request !== this.navigationSeq || model !== this.model) return null
     const key = model.blocks[safe].key
     const element = this.content?.querySelector<HTMLElement>(`[data-block-key="${CSS.escape(key)}"]`) ?? null
     if (element) {
-      const block = model.blocks[safe]
       if (block.oversized) {
         const sourceLength = Math.max(1, block.originalEnd - block.originalStart)
         const ratio = Math.max(0, Math.min(1, withinBlock / Math.max(1, block.estimatedHeight)))
-        ;(element as any).showChunk?.(Math.floor(sourceLength * ratio / OVERSIZED_CHUNK_CHARS))
+        this.showSourceAt.get(element)?.(match?.offset ?? Math.floor(sourceLength * ratio), match?.length ?? 0)
       }
-      const top = Math.max(0, leading + (this.prefix[safe] || 0) + withinBlock)
-      if (Math.abs(this.scroller.scrollTop - top) > 1) this.scroller.scrollTop = top
+      // 远距离跳转后估算高度已经变化，按实际 DOM 校正，文末由浏览器限制最大滚动量。
+      const rect = element.getBoundingClientRect()
+      const actualTop = this.scroller.scrollTop + rect.top - this.scroller.getBoundingClientRect().top
+      const top = Math.max(0, (rect.height ? actualTop : leading + (this.prefix[safe] || 0)) + outerOffset)
+      if (Math.abs(this.scroller.scrollTop - top) > 1) scrollImmediately(this.scroller, top)
     }
     return element
   }
@@ -443,20 +541,64 @@ export class VirtualPreview {
   }
 
   async scrollToAnchor(id: string): Promise<HTMLElement | null> {
-    const heading = await this.scrollToHeading(id)
-    if (heading) return heading
-    const tail = this.model?.blocks.find(block => block.footnoteTail)
+    const heading = this.model?.headings.find(item => item.id === id)
+    if (heading) return this.scrollToBlock(heading.blockIndex)
+    const tail = this.footnoteTail
     if (!tail) return null
     const root = await this.scrollToBlock(tail.index)
     return root?.querySelector<HTMLElement>(`#${CSS.escape(id)}`) ?? null
   }
 
-  async scrollToSourceLine(line: number): Promise<HTMLElement | null> {
-    const blocks = this.model?.blocks || []
-    const block = blocks.find(item => line >= item.startLine && line < item.endLine)
-      || blocks.find(item => item.startLine >= line)
-      || blocks[blocks.length - 1]
-    return block ? this.scrollToBlock(block.index) : null
+  async scrollToBoundary(edge: 'start' | 'end'): Promise<void> {
+    const request = ++this.navigationSeq
+    const atStart = edge === 'start'
+    scrollImmediately(this.scroller, atStart ? 0 : this.scroller.scrollHeight)
+    await this.render()
+    if (request !== this.navigationSeq || !this.model || !this.content) return
+    const block = this.model.blocks[atStart ? 0 : this.model.blocks.length - 1]
+    if (block?.oversized) {
+      const element = atStart ? this.content.firstElementChild : this.content.lastElementChild
+      if (element instanceof HTMLElement && element.dataset.blockKey === block.key) {
+        this.showSourceAt.get(element)?.(atStart ? 0 : block.originalEnd - block.originalStart, 0)
+      }
+    }
+    // 文末补块后实际高度可能大于估算值。
+    if (!atStart) scrollImmediately(this.scroller, this.scroller.scrollHeight)
+  }
+
+  async scrollToOriginalOffset(offset: number): Promise<HTMLElement | null> {
+    const model = this.model
+    if (!model || !Number.isFinite(offset)) return null
+    const line = firstOffsetAtOrAfter(model.originalLineStarts, Math.floor(offset) + 1) - 1
+    return this.scrollToSourceLine(Math.max(0, line - model.originalLineOffset), Math.floor(offset))
+  }
+
+  async scrollToSourceLine(line: number, originalOffset?: number): Promise<HTMLElement | null> {
+    const model = this.model
+    if (!model || !Number.isFinite(line)) return null
+    const blocks = model.blocks
+    // 脚注尾块可能映射到正文中间的定义行，排除它后按正文结束行二分。
+    const count = this.footnoteTail?.index ?? blocks.length
+    if (!count) return null
+    let low = 0
+    let high = count - 1
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (blocks[mid].endLine <= line) low = mid + 1
+      else high = mid
+    }
+    const block = blocks[low]
+    if (block.oversized) {
+      // 源码行长可能悬殊，先查行首，再按折行进度估算这一行内的字符位置。
+      const index = Math.floor(line) + model.originalLineOffset
+      const start = model.originalLineStarts[index] ?? block.originalEnd
+      const end = model.originalLineStarts[index + 1] ?? block.originalEnd
+      const position = originalOffset ?? start + Math.floor((end - start) * (line - Math.floor(line)))
+      const offset = Math.max(0, Math.min(block.originalEnd, position) - block.originalStart)
+      return this.jumpToBlock(low, 0, ++this.navigationSeq, { offset, length: 0 })
+    }
+    const ratio = Math.max(0, Math.min(1, (line - block.startLine) / (block.endLine - block.startLine)))
+    return this.scrollToBlock(low, this.heights[low] * ratio)
   }
 
   private collectFindOffsets(term: string, caseSensitive: boolean): number[] {
@@ -517,11 +659,20 @@ export class VirtualPreview {
     return -1
   }
 
+  resetFind(): void {
+    this.navigationSeq++
+    this.findTerm = ''
+    this.findIndex = -1
+    this.findOffsets = []
+  }
+
   async find(term: string, caseSensitive: boolean, forward: boolean): Promise<VirtualFindResult> {
+    const request = ++this.navigationSeq
     const model = this.model
     if (!model || !term) return { found: false, total: 0, index: -1 }
-    if (this.findTerm !== term) {
+    if (this.findTerm !== term || this.findCaseSensitive !== caseSensitive) {
       this.findTerm = term
+      this.findCaseSensitive = caseSensitive
       this.findOffsets = this.collectFindOffsets(term, caseSensitive)
       this.findIndex = forward ? -1 : this.findOffsets.length
     }
@@ -538,12 +689,22 @@ export class VirtualPreview {
       if (blockIndex >= 0) {
         const block = model.blocks[blockIndex]
         const ratio = Math.max(0, Math.min(1, (offset - block.sourceStart) / Math.max(1, block.sourceEnd - block.sourceStart)))
-        const element = await this.scrollToBlock(blockIndex, ratio * block.estimatedHeight)
-        const range = element ? this.rangeForTerm(element, term, caseSensitive) : null
+        const match = { offset: offset - block.sourceStart, length: term.length }
+        const element = await this.jumpToBlock(blockIndex, ratio * block.estimatedHeight, request, match)
+        if (request !== this.navigationSeq || model !== this.model) return { found: false, total: 0, index: -1 }
+        if (!element) return { found: false, total: 0, index: -1 }
+        const page = block.oversized ? element.querySelector<HTMLElement>('.virtual-block-oversized-source') : null
+        // 分页展示原文。预处理可能插入字符，精确偏移不匹配时仍按页内序号查找。
+        const pageStart = Number(page?.dataset.chunkStart ?? 0)
+        const direct = page && this.rangeInSourcePage(page, match.offset - pageStart, term, caseSensitive)
+        const range = direct ?? this.rangeForTerm(page ?? element, term, caseSensitive,
+          next - firstOffsetAtOrAfter(this.findOffsets, block.sourceStart + pageStart))
         if (range) {
           const selection = window.getSelection()
           selection?.removeAllRanges()
           selection?.addRange(range)
+          if (page) this.revealMatch(range, element)
+          this.revealMatch(range, this.scroller)
           return { found: true, total, index: next }
         }
       }
@@ -554,19 +715,44 @@ export class VirtualPreview {
     return { found: false, total: 0, index: -1 }
   }
 
-  private rangeForTerm(root: HTMLElement, term: string, caseSensitive: boolean): Range | null {
+  private revealMatch(range: Range, container: HTMLElement): void {
+    if (!range.getBoundingClientRect || !container.clientHeight) return
+    const rect = range.getBoundingClientRect()
+    const viewport = container.getBoundingClientRect()
+    if (rect.top < viewport.top || rect.bottom > viewport.bottom) {
+      scrollImmediately(container, container.scrollTop + rect.top - viewport.top - container.clientHeight * 0.35)
+    }
+  }
+
+  private rangeInSourcePage(page: HTMLElement, start: number, term: string, caseSensitive: boolean): Range | null {
+    const node = page.firstChild
+    if (!node || start < 0) return null
+    const text = node.textContent?.slice(start, start + term.length)
+    if (caseSensitive ? text !== term : text?.toLowerCase() !== term.toLowerCase()) return null
+    const range = document.createRange()
+    range.setStart(node, start)
+    range.setEnd(node, start + term.length)
+    return range
+  }
+
+  private rangeForTerm(root: HTMLElement, term: string, caseSensitive: boolean, ordinal: number): Range | null {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
     const needle = caseSensitive ? term : term.toLowerCase()
     let node: Node | null
     while ((node = walker.nextNode())) {
       const text = node.textContent || ''
       const haystack = caseSensitive ? text : text.toLowerCase()
-      const index = haystack.indexOf(needle)
-      if (index < 0) continue
-      const range = document.createRange()
-      range.setStart(node, index)
-      range.setEnd(node, index + term.length)
-      return range
+      let index = haystack.indexOf(needle)
+      while (index >= 0) {
+        if (ordinal === 0) {
+          const range = document.createRange()
+          range.setStart(node, index)
+          range.setEnd(node, index + term.length)
+          return range
+        }
+        ordinal--
+        index = haystack.indexOf(needle, index + needle.length)
+      }
     }
     return null
   }
@@ -602,6 +788,9 @@ export class VirtualPreview {
     this.root?.remove()
     this.root = null
     this.model = null
+    this.headingIds.clear()
+    this.footnoteTail = undefined
+    this.loading = null
     this.content = null
     this.metaHost = null
     this.topSpacer = null

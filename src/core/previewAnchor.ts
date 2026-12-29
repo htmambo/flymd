@@ -25,17 +25,26 @@ export function makePreviewHeadingId(text: string, index: number): string {
   return base || `toc-${index}`
 }
 
+// 所有已分配的 ID 都占位，包括自动追加的后缀和原文里显式写出的同名 ID。
+export function createHeadingIdAllocator(): (base: string) => string {
+  const nextSuffix = new Map<string, number>()
+  return (base) => {
+    let id = base
+    let suffix = nextSuffix.get(base) ?? 1
+    while (nextSuffix.has(id)) id = `${base}-${suffix++}`
+    nextSuffix.set(base, suffix)
+    if (id !== base) nextSuffix.set(id, 1)
+    return id
+  }
+}
+
 export function ensurePreviewHeadingIds(root: ParentNode): void {
   try {
-    const used = new Set<string>()
+    const allocate = createHeadingIdAllocator()
     const heads = Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6')) as HTMLElement[]
     heads.forEach((h, idx) => {
-      let id = String(h.getAttribute('id') || '').trim()
-      if (!id) id = makePreviewHeadingId(h.textContent || '', idx)
-      const base = id
-      let n = 1
-      while (used.has(id)) id = `${base}-${n++}`
-      used.add(id)
+      const base = String(h.getAttribute('id') || '').trim() || makePreviewHeadingId(h.textContent || '', idx)
+      const id = allocate(base)
       if (h.getAttribute('id') !== id) h.setAttribute('id', id)
     })
   } catch {}

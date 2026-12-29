@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest'
+import { codeFolding, foldEffect, unfoldEffect } from '@codemirror/language'
+import { EditorView } from '@codemirror/view'
 import { Cm6Editor } from './cm6Editor'
 import { createCm6LivePreview } from './cm6LivePreview'
 
@@ -11,19 +13,56 @@ beforeEach(() => {
 })
 
 function waitForWidgets(): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, 40))
-}
-
-function mockVisibleRange(editor: Cm6Editor): void {
-  Object.defineProperty((editor as any).view, 'visibleRanges', {
-    configurable: true,
-    get: () => [{ from: 0, to: (editor as any).view.state.doc.length }],
-  })
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
 }
 
 describe('cm6LivePreview interaction', () => {
-  it('点击渲染块先落光标并恢复源码', async () => {
-    const source = 'before\n\n$$\nx^2\n$$'
+  it('粘贴大量公式时等待真实视口，避免为全文创建替换组件', async () => {
+    const view = new EditorView({
+      parent,
+      doc: '开头\n',
+      extensions: createCm6LivePreview({ render: el => { el.textContent = '公式' } }),
+    })
+    try {
+      await waitForWidgets()
+      view.dispatch({ changes: { from: view.state.doc.length, insert: '$$\nx\n$$\n\n'.repeat(1000) } })
+      const decorations = view.state.facet(EditorView.decorations)
+      expect(decorations.every(set => typeof set === 'function' || set.size === 0)).toBe(true)
+      await waitForWidgets()
+      expect(parent.querySelector('.cm6-rendered-block')).not.toBeNull()
+    } finally {
+      view.destroy()
+    }
+  })
+
+  it('长公式替换后保持挂载，折叠和展开仍生效', async () => {
+    const source = 'before\n\n$$\n' + 'x+'.repeat(20) + '1\n$$\n\nafter'
+    const editor = new Cm6Editor({
+      parent,
+      document: source,
+      onChange: () => {},
+      extensions: [codeFolding(), ...createCm6LivePreview({ render: el => { el.textContent = '公式' } })],
+    })
+    const view = EditorView.findFromDOM(editor.dom)!
+    try {
+      await waitForWidgets()
+      const widget = parent.querySelector('.cm6-rendered-block')
+      expect(widget).not.toBeNull()
+      expect(view.visibleRanges.length).toBeGreaterThan(1)
+      await waitForWidgets()
+      expect(parent.querySelector('.cm6-rendered-block')).toBe(widget)
+      const fold = { from: source.indexOf('$$'), to: source.lastIndexOf('$$') + 2 }
+      view.dispatch({ effects: foldEffect.of(fold) })
+      expect(parent.querySelector('.cm6-rendered-block')).toBeNull()
+      view.dispatch({ effects: unfoldEffect.of(fold) })
+      expect(parent.querySelector('.cm6-rendered-block')).not.toBeNull()
+    } finally {
+      editor.destroy()
+    }
+  })
+
+  it('前文插入后点击复用的渲染块，光标落在更新后的源码位置', async () => {
+    const source = 'before\n\n$$\nx^2\n$$\n\nafter'
     const editor = new Cm6Editor({
       parent,
       document: source,
@@ -32,14 +71,15 @@ describe('cm6LivePreview interaction', () => {
         render: element => { element.textContent = '渲染完成' },
       }),
     })
-    mockVisibleRange(editor)
     await waitForWidgets()
     const widget = parent.querySelector('.cm6-rendered-block') as HTMLElement | null
     expect(widget?.textContent).toBe('渲染完成')
+    const view = EditorView.findFromDOM(editor.dom)!
+    view.dispatch({ changes: { from: 2, insert: '前文' } })
+    expect(parent.querySelector('.cm6-rendered-block')).toBe(widget)
     widget?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
-    await waitForWidgets()
     expect(parent.querySelector('.cm6-rendered-block')).toBeNull()
-    expect((editor as any).view.state.selection.main.anchor).toBe(source.indexOf('$$'))
+    expect(view.state.selection.main.anchor).toBe(source.indexOf('$$') + 2)
     editor.destroy()
   })
 
@@ -52,7 +92,6 @@ describe('cm6LivePreview interaction', () => {
         render: async () => { throw new Error('invalid diagram') },
       }),
     })
-    mockVisibleRange(editor)
     await waitForWidgets()
     expect(parent.querySelector('.cm6-rendered-block')?.textContent).toBe('A-->B')
     editor.destroy()

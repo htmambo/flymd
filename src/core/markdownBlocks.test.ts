@@ -74,6 +74,13 @@ describe('markdownBlocks — 索引与边界', () => {
     expect(model.headings.map(heading => heading.blockIndex)).toEqual([0, 1, 2])
   })
 
+  it('同名标题编号跳过显式后缀，按文档独立分配', async () => {
+    const model = await createMarkdownBlockModel('## X\n## x-1\n## x!\n## x-2\n## x', md)
+    expect(model.headings.map(h => h.id)).toEqual(['x', 'x-1', 'x-2', 'x-2-1', 'x-3'])
+    const repeated = await createMarkdownBlockModel('## x\n'.repeat(8000), md)
+    expect(repeated.headings[7999].id).toBe('x-7999')
+  })
+
   it('超过行数或字符阈值的单块进入只读降级标记', async () => {
     const byLines = await createMarkdownBlockModel(`\`\`\`text\n${'x\n'.repeat(OVERSIZED_BLOCK_LINES + 1)}\`\`\``, md)
     expect(byLines.blocks[0].oversized).toBe(true)

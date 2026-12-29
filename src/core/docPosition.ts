@@ -177,7 +177,7 @@ export function createDocPositionStore(deps: DocPositionStoreDeps): DocPositionS
       if (!p) return
       const map = await getMap()
       const s = map[p]
-      if (!s) return
+      if (!s || deps.getCurrentFilePath() !== p) return
       const editor = deps.getEditor()
       const preview = deps.getPreview()
       // 恢复编辑器光标与滚动

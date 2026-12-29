@@ -150,6 +150,7 @@ export class Cm6Editor {
     const start = toPosition(anchor)
     this.view.dispatch({
       selection: EditorSelection.single(start, head === anchor ? start : toPosition(head)),
+      scrollIntoView: true,
     })
   }
 

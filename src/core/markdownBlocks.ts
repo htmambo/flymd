@@ -1,5 +1,5 @@
 import type MarkdownIt from 'markdown-it'
-import { makePreviewHeadingId } from './previewAnchor'
+import { createHeadingIdAllocator, makePreviewHeadingId } from './previewAnchor'
 
 interface Token {
   type: string
@@ -57,6 +57,8 @@ export interface MarkdownBlockModel {
   originalLineStarts: number[]
   taskCount: number
   requiresLegacy: boolean
+  // Worker 解析时按需补齐视口块的 HTML。主线程解析模型不设置此字段。
+  loadBlocks?: (blocks: MarkdownBlock[]) => Promise<boolean>
 }
 
 export interface MarkdownBlockModelOptions {
@@ -174,7 +176,7 @@ function buildModelFromTokens(
 ): MarkdownBlockModel {
   const blocks: MarkdownBlock[] = []
   const headings: MarkdownHeading[] = []
-  const usedHeadingIds = new Set<string>()
+  const allocateHeadingId = createHeadingIdAllocator()
   const keyOrdinals = new Map<string, number>()
   const references = env.references ? hashText(JSON.stringify(env.references)) : ''
   // 脚注定义没有独立的行映射，序号和回链取决于全文引用顺序。
@@ -242,11 +244,7 @@ function buildModelFromTokens(
       const headingToken = group[headingTokenIndex]
       const text = inlineText(group[headingTokenIndex + 1])
       const level = Math.max(1, Math.min(6, Number(headingToken.tag.slice(1)) || 1))
-      const baseId = makePreviewHeadingId(text, startLine)
-      let id = baseId
-      let suffix = 1
-      while (usedHeadingIds.has(id)) id = `${baseId}-${suffix++}`
-      usedHeadingIds.add(id)
+      const id = allocateHeadingId(makePreviewHeadingId(text, startLine))
       headings.push({ id, text, level, blockIndex: index, startLine })
     }
   }

@@ -18,9 +18,11 @@ export function splitYamlFrontMatter(raw: string): { frontMatter: string | null;
       bom = '﻿'
       text = text.slice(1)
     }
+    // 无头部的长文档避免为每一行分配字符串，首行的判断与下方 trim 一致。
+    const firstBreak = text.indexOf('\n')
+    if (firstBreak < 0 || text.slice(0, firstBreak).trim() !== '---') return { frontMatter: null, body: raw }
     const lines = text.split('\n')
     if (lines.length < 3) return { frontMatter: null, body: raw }
-    if (lines[0].trim() !== '---') return { frontMatter: null, body: raw }
     let end = -1
     for (let i = 1; i < lines.length; i++) {
       if (lines[i].trim() === '---') { end = i; break }

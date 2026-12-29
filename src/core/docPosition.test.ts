@@ -252,6 +252,19 @@ describe('createDocPositionStore (regression: pre-existing restore behavior)', (
     expect(refreshStatus).toHaveBeenCalled()
   })
 
+  it('读取位置时切换文档，不把旧选区写入新文档', async () => {
+    readLibraryPrivateMock.mockResolvedValueOnce({
+      version: 1,
+      docPos: { '/doc.md': { pos: 2, end: 4, scroll: 0, pscroll: 0, mode: 'edit', ts: 1 } },
+    })
+    let path = '/doc.md'
+    const deps = makeDeps({ getCurrentFilePath: () => path, refreshStatus: vi.fn() })
+    const restore = createDocPositionStore(deps).restore()
+    path = '/other.md'
+    await restore
+    expect(deps.refreshStatus).not.toHaveBeenCalled()
+  })
+
   it('restore is a no-op when path has no entry', async () => {
     readLibraryPrivateMock.mockResolvedValueOnce({ version: 1, docPos: {} })
     const editor = makeEditor('xx', 0, 0)

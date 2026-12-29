@@ -16,6 +16,7 @@ type SplitDeps = {
 }
 
 let splitPreviewEnabled = false
+let restorePreviewRatio: number | null = null
 
 // 分屏比例相关
 const SPLIT_RATIO_KEY = 'flymd:split-ratio'
@@ -143,19 +144,6 @@ function getScrollRatio(el: HTMLElement): number {
   return Math.max(0, Math.min(1, el.scrollTop / range))
 }
 
-function restoreScrollRatio(el: HTMLElement, ratio: number): void {
-  const r = Math.max(0, Math.min(1, ratio))
-  const apply = () => {
-    try {
-      const range = Math.max(0, el.scrollHeight - el.clientHeight)
-      el.scrollTop = range * r
-    } catch {}
-  }
-  apply()
-  window.setTimeout(apply, 50)
-  window.setTimeout(apply, 180)
-}
-
 // 当前是否处于“允许分屏”的环境：源码模式 + 非所见 + 非便签
 function isSupportedContext(): boolean {
   const { mode, wysiwyg } = getModeState()
@@ -167,7 +155,7 @@ function setSplitEnabled(enabled: boolean, deps: SplitDeps): void {
   const { container, editor, preview } = deps
   if (enabled === splitPreviewEnabled) return
 
-  let restorePreviewRatio: number | null = null
+  restorePreviewRatio = null
 
   if (enabled) {
     // 窗口太窄时禁止开启，避免界面严重拥挤；先判断，避免把阅读模式切到源码后才失败。
@@ -223,15 +211,13 @@ function setSplitEnabled(enabled: boolean, deps: SplitDeps): void {
     // 强制显示预览并渲染一次
     try { preview.classList.remove('hidden') } catch {}
     try { flymd.flymdRefreshPreview?.() } catch {}
-    if (restorePreviewRatio != null) {
-      restoreScrollRatio(preview, restorePreviewRatio)
-    }
   } else {
     // 关闭分屏时：移除拖拽手柄，重置CSS变量
     removeResizeHandle()
     container.style.removeProperty('--split-ratio')
     // 如果仍处于"纯源码模式"，恢复为仅编辑器视图
     if (mode === 'edit' && !wysiwyg && !isStickyNoteMode()) {
+      flymd.flymdCancelSplitPreview?.()
       try { preview.classList.add('hidden') } catch {}
     }
   }
@@ -263,13 +249,22 @@ function toggleSplit(deps: SplitDeps): void {
   setSplitEnabled(!splitPreviewEnabled, deps)
 }
 
-// 根据编辑器滚动百分比，将预览滚动到对应位置
+// 首尾对齐边界。中间优先使用源码行，行号布局不可用时按比例回退。
 function syncPreviewScrollFromEditor(editor: HTMLTextAreaElement, preview: HTMLDivElement): void {
   const er = Math.max(0, editor.scrollHeight - editor.clientHeight)
+  const flymd = getFlymd()
+  // 超大块可能只在块内滚动，外层预览没有滚动条也需要同步页码。
+  if (restorePreviewRatio == null && flymd.flymdIsVirtualPreview?.()) {
+    const target = editor.scrollTop <= 0 ? 'start' : editor.scrollTop >= er - 1 ? 'end' : flymd.flymdGetSourceViewportLine?.()
+    if (target != null && flymd.flymdVirtualPreviewScrollToLine?.(target)) return
+  }
   const pr = Math.max(0, preview.scrollHeight - preview.clientHeight)
-  if (er <= 0 || pr <= 0) return
-  const ratio = editor.scrollTop / er
+  if (pr <= 0) return
+  const ratio = restorePreviewRatio ?? getScrollRatio(editor)
+  const behavior = preview.style.scrollBehavior
+  preview.style.scrollBehavior = 'auto'
   preview.scrollTop = ratio * pr
+  preview.style.scrollBehavior = behavior
 }
 
 function bindScrollSync(deps: SplitDeps): void {
@@ -278,6 +273,7 @@ function bindScrollSync(deps: SplitDeps): void {
   const throttledSync = createRafThrottle(() => {
     if (!splitPreviewEnabled) return
     if (!isSupportedContext()) return
+    restorePreviewRatio = null
     try {
       syncPreviewScrollFromEditor(editor, preview)
     } catch {}
@@ -286,24 +282,13 @@ function bindScrollSync(deps: SplitDeps): void {
 }
 
 // 文本内容变化时的预览同步（仅在分屏 + 源码模式下生效）
-function bindContentSync(): void {
+function bindContentSync(editor: HTMLTextAreaElement): void {
   const flymd = getFlymd()
-  const editor = document.querySelector('.editor') as HTMLTextAreaElement | null
-  if (!editor) return
-
-  let timer: number | null = null
-
   editor.addEventListener('input', () => {
-    if (!splitPreviewEnabled) return
-    if (!isSupportedContext()) return
-    try {
-      if (timer != null) window.clearTimeout(timer)
-      // 轻微防抖：避免每个键都触发完整渲染
-      timer = window.setTimeout(() => {
-        timer = null
-        try { flymd.flymdRefreshPreview?.() } catch {}
-      }, 240)
-    } catch {}
+    if (!splitPreviewEnabled || !isSupportedContext()) return
+    // flymdRefreshPreview 统一按文档长度防抖。
+    flymd.flymdCancelSplitPreview?.()
+    flymd.flymdRefreshPreview?.()
   })
 }
 
@@ -384,12 +369,17 @@ function initSplitPreview(): void {
       setSplitEnabled(!!enabled, deps)
     }
     flymd.flymdGetSplitPreviewEnabled = () => splitPreviewEnabled
+    flymd.flymdSyncSplitPreview = () => {
+      if (!splitPreviewEnabled || !isSupportedContext()) return
+      syncPreviewScrollFromEditor(editor, preview)
+      restorePreviewRatio = null
+    }
     flymd.flymdToggleSplitPreview = () => {
       toggleSplit(deps)
     }
 
     bindScrollSync(deps)
-    bindContentSync()
+    bindContentSync(editor)
     bindAutoClose(deps)
     installGlobalHooks(deps)
   } catch {}

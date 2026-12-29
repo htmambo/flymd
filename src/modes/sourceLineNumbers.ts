@@ -1,4 +1,4 @@
-import { logInfo, logDebug } from '../core/logger'
+import { logInfo } from '../core/logger'
 import {
   SOURCE_LINE_NUMBERS_CHANGED_EVENT,
   getSourceLineNumbersEnabled,
@@ -478,6 +478,14 @@ function installLineNumbers(): void {
       }
     }
 
+    // 分屏复用折行高度，返回从零开始的行号和行内进度。
+    flymd.flymdGetSourceViewportLine = (): number | null => {
+      if (!lineNumbersActive || needsTextRefresh || needsLayoutRefresh || !rowOffsets.length) return null
+      const top = Math.max(0, editor.scrollTop)
+      const line = findLineByYOffset(rowOffsets, top, totalHeight)
+      return line + Math.min(1, (top - rowOffsets[line]) / Math.max(1, rowHeights[line]))
+    }
+
     flymd.flymdGetSourceEditorLinesSnapshot = () => {
       try {
         return {
@@ -501,12 +509,6 @@ function installLineNumbers(): void {
       lineNumbers.style.counterReset = 'flymd-line 0'
     }
 
-    const rebuildTextState = (text: string) => {
-      lines = splitLines(text)
-      lineStarts = buildLineStarts(lines)
-      lastText = text
-    }
-
     const resetLayoutState = (metrics: Metrics) => {
       rowHeights = new Array<number>(lines.length).fill(metrics.lineHeight)
       rowOffsets = new Array<number>(lines.length).fill(0)
@@ -514,20 +516,7 @@ function installLineNumbers(): void {
       clearRenderedRows(false)
     }
 
-    const rebuildAllState = (metrics: Metrics | null, text: string) => {
-      rebuildTextState(text)
-      if (metrics) resetLayoutState(metrics)
-      else {
-        rowHeights = []
-        rowOffsets = []
-        totalHeight = 0
-        clearRenderedRows(true)
-      }
-      activeRow = 0
-    }
-
     const syncGutterWidth = () => {
-      if (!lineNumbersPrefEnabled) return false
       const digits = Math.max(2, String(Math.max(1, lines.length)).length)
       const widthPx = Math.max(48, 20 + digits * 10)
       const next = `${widthPx}px`
@@ -609,7 +598,6 @@ function installLineNumbers(): void {
     const applyTextPatch = (text: string, metrics: Metrics | null, hint: InputPatchHint | null) => {
       if (text === lastText) return
       // perf 批次 H 分相观测：大文档补丁（含批测/offsets 重建）≥300ms 时记录
-      try { logDebug('[行号栏] applyTextPatch 开始', { 行数: text.split('\n').length }) } catch {}
       const _tPatch = performance.now()
       const patch = (hint ? createLinePatchFromHint(lastText, text, hint) : null)
         || createLinePatch(lastText, text, lines, lineStarts)
@@ -622,17 +610,22 @@ function installLineNumbers(): void {
       const oldLineCount = patch.oldLineCount
       const newLineCount = patch.newLines.length
 
-      lines.splice(startLine, oldLineCount, ...patch.newLines)
-      if (lineStarts.length) {
+      // 大段替换避免把每一行作为 splice 的独立参数传给 WebView。
+      if (newLineCount > 8192) {
+        lines = lines.slice(0, startLine).concat(patch.newLines, lines.slice(startLine + oldLineCount))
+        lineStarts = buildLineStarts(lines)
+        needsLayoutRefresh = true
+      } else {
+        lines.splice(startLine, oldLineCount, ...patch.newLines)
         lineStarts.splice(startLine, oldLineCount, ...new Array<number>(newLineCount).fill(0))
+        rebuildLineStartsFrom(lines, lineStarts, startLine)
       }
-      rebuildLineStartsFrom(lines, lineStarts, startLine)
       lastText = text
       activeRow = 0
       // 行数变化时才全量清空行号 DOM；同行编辑（如打字）只需就地更新几何信息
       if (oldLineCount !== newLineCount) clearRenderedRows(false)
 
-      if (!metrics || !rowHeights.length) return
+      if (!metrics || !rowHeights.length || needsLayoutRefresh) return
 
       rowHeights.splice(startLine, oldLineCount, ...new Array<number>(newLineCount).fill(metrics.lineHeight))
       totalHeight = rebuildRowOffsetsFrom(rowHeights, rowOffsets, startLine)
@@ -751,7 +744,7 @@ function installLineNumbers(): void {
       shell.classList.toggle('line-numbers-disabled', !lineNumbersActive)
 
       // composing 期间跳过所有文本处理（全文 diff / rebuildLineStarts / rebuildRowOffsets 均 O(N)），
-      // 只做 scroll 同步和 active row 高亮，compositionend 会触发 needsLayoutRefresh 做完整刷新
+      // 只做 scroll 同步和 active row 高亮，保留期间的布局变更到 compositionend。
       if (_composing) {
         if (lineNumbersActive) {
           syncScroll()
@@ -761,26 +754,17 @@ function installLineNumbers(): void {
             activeRow = setActiveRow(renderedRows, renderedStartLine, renderedEndLine, lines.length, nextRow, activeRow)
           }
         }
-        needsTextRefresh = false
-        needsLayoutRefresh = false
         return
       }
 
       const text = String(editor.value || '')
       const textChanged = needsTextRefresh || text !== lastText
 
-      if (textChanged) {
-        if (lineNumbersPrefEnabled) {
-          if (!currentMetrics) currentMetrics = readMetrics(editor)
-          applyTextPatch(text, currentMetrics, pendingInputPatch)
-        } else {
-          applyTextPatch(text, null, pendingInputPatch)
-        }
-      }
+      // 阅读和所见模式也要维护大纲、状态栏使用的文本索引。行高在切回源码时再测。
+      if (textChanged) applyTextPatch(text, lineNumbersActive ? currentMetrics : null, pendingInputPatch)
       pendingInputPatch = null
 
-      if (lineNumbersPrefEnabled) {
-        if (!currentMetrics) currentMetrics = readMetrics(editor)
+      if (lineNumbersActive) {
         const gutterWidthChanged = syncGutterWidth()
         const layoutNeedsRefresh =
           needsLayoutRefresh
@@ -791,22 +775,16 @@ function installLineNumbers(): void {
 
         let forceRender = textChanged || activeChanged
 
-        if (layoutNeedsRefresh && currentMetrics) {
+        if (layoutNeedsRefresh) {
           currentMetrics = readMetrics(editor)
           lastMetricsKey = applyMeasureStyle(shell, editor, gutter, measure, currentMetrics)
           remeasureAll(currentMetrics)
           forceRender = true
         }
 
-        if (lineNumbersActive) {
-          const scrolled = syncScroll()
-          renderVisibleRows(forceRender || scrolled)
-        } else {
-          clearRenderedRows(true)
-          activeRow = 0
-          lastScrollTop = Number.NaN
-        }
-      } else {
+        const scrolled = syncScroll()
+        renderVisibleRows(forceRender || scrolled)
+      } else if (currentMetrics) {
         currentMetrics = null
         lastMetricsKey = ''
         lastGutterWidth = ''
@@ -935,8 +913,6 @@ function installLineNumbers(): void {
       }
     } catch {}
 
-    rebuildAllState(lineNumbersPrefEnabled ? readMetrics(editor) : null, lastText)
-    if (lineNumbersPrefEnabled) currentMetrics = readMetrics(editor)
     schedule('layout')
   } catch {}
 }

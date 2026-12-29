@@ -1,4 +1,5 @@
 import { EditorState, StateEffect, StateField, type Extension, type Text, type Transaction } from '@codemirror/state'
+import { foldedRanges } from '@codemirror/language'
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { RangeSetBuilder } from '@codemirror/state'
 
@@ -12,7 +13,8 @@ export interface Cm6Block {
 }
 
 interface ViewInfo {
-  ranges: readonly { from: number; to: number }[]
+  from: number
+  to: number
   composing: boolean
 }
 
@@ -59,10 +61,18 @@ export function parseCm6Blocks(document: string): Cm6Block[] {
 const setViewInfo = StateEffect.define<ViewInfo>()
 
 const viewInfoField = StateField.define<ViewInfo>({
-  create: () => ({ ranges: [], composing: false }),
+  create: () => ({ from: 0, to: 0, composing: false }),
   update: (value, transaction) => {
     for (const effect of transaction.effects) {
       if (effect.is(setViewInfo)) return effect.value
+    }
+    // 文字变化到下一帧重测之间，候选范围也要随文档移动，避免文末组件短暂消失。
+    if (transaction.docChanged) {
+      const from = transaction.changes.mapPos(value.from)
+      const to = transaction.changes.mapPos(value.to, 1)
+      // 粘贴或全文替换可能让映射结果覆盖整篇。新增跨度超过原视口时等下一帧重测。
+      if (to - from > 2 * (value.to - value.from)) return { from: 0, to: 0, composing: value.composing }
+      return { from, to, composing: value.composing }
     }
     return value
   },
@@ -105,7 +115,6 @@ class Cm6BlockWidget extends WidgetType {
     private readonly kind: Cm6WidgetKind,
     private readonly source: string,
     private readonly deps: Cm6LivePreviewDeps,
-    private readonly reveal: () => void,
   ) {
     super()
   }
@@ -114,7 +123,7 @@ class Cm6BlockWidget extends WidgetType {
     return this.kind === other.kind && this.source === other.source
   }
 
-  override toDOM(): HTMLElement {
+  override toDOM(view: EditorView): HTMLElement {
     const element = document.createElement('div')
     element.className = `cm6-rendered-block cm6-rendered-${this.kind}`
     element.setAttribute('role', 'button')
@@ -123,7 +132,9 @@ class Cm6BlockWidget extends WidgetType {
     const reveal = (event: Event) => {
       event.preventDefault()
       event.stopPropagation()
-      this.reveal()
+      // 前文增删后 CM6 会复用相同组件，点击时读取它在当前文档中的位置。
+      view.dispatch({ selection: { anchor: view.posAtDOM(element) } })
+      view.focus()
     }
     element.addEventListener('mousedown', reveal)
     element.addEventListener('keydown', event => {
@@ -148,38 +159,36 @@ class Cm6BlockWidget extends WidgetType {
   }
 }
 
-function buildDecorations(state: EditorState, deps: Cm6LivePreviewDeps, reveal: (from: number) => void): DecorationSet {
+function buildDecorations(state: EditorState, deps: Cm6LivePreviewDeps): DecorationSet {
   const info = state.field(viewInfoField)
   if (info.composing) return Decoration.none
   const selection = state.selection.main
+  const folds = foldedRanges(state)
   const builder = new RangeSetBuilder<Decoration>()
   for (const block of state.field(blocksField)) {
-    const fullyVisible = info.ranges.some(range => range.from <= block.from && range.to >= block.to)
-    if (!fullyVisible) continue
+    if (block.from > info.to) break
+    if (block.from < info.from || block.to > info.to) continue
     const active = selection.from <= block.to && selection.to >= block.from
     if (active) continue
-    builder.add(block.from, block.to, Decoration.replace({ widget: new Cm6BlockWidget(block.kind, block.source, deps, () => reveal(block.from)) }))
+    let folded = false
+    folds.between(block.from, block.to, (from, to) => {
+      if (from < block.to && to > block.from) folded = true
+    })
+    if (folded) continue
+    builder.add(block.from, block.to, Decoration.replace({ widget: new Cm6BlockWidget(block.kind, block.source, deps) }))
   }
   return builder.finish()
 }
 
 export function createCm6LivePreview(deps: Cm6LivePreviewDeps): Extension[] {
-  let editorView: EditorView | null = null
-  const reveal = (from: number) => {
-    if (!editorView) return
-    editorView.dispatch({ selection: { anchor: from } })
-    editorView.focus()
-  }
   const widgetsField = StateField.define<DecorationSet>({
     create: () => Decoration.none,
-    update: (_decorations, transaction) => buildDecorations(transaction.state, deps, reveal),
+    update: (_decorations, transaction) => buildDecorations(transaction.state, deps),
   })
   const viewportPlugin = ViewPlugin.fromClass(class {
-    private pending = false
-    private destroyed = false
+    private frame = 0
 
     constructor(private readonly view: EditorView) {
-      editorView = view
       this.schedule()
     }
 
@@ -187,20 +196,26 @@ export function createCm6LivePreview(deps: Cm6LivePreviewDeps): Extension[] {
       if (update.docChanged || update.selectionSet || update.viewportChanged) this.schedule()
     }
 
-    private schedule(): void {
-      if (this.pending || this.destroyed) return
-      this.pending = true
-      queueMicrotask(() => {
-        this.pending = false
-        if (this.destroyed) return
-        this.view.dispatch({ effects: setViewInfo.of({ ranges: this.view.visibleRanges, composing: this.view.composing }) })
+    schedule(): void {
+      if (this.frame) return
+      this.frame = requestAnimationFrame(() => {
+        this.frame = 0
+        // visibleRanges 会排除组件自己替换的源码，反复用它决定是否替换会形成反馈循环。
+        const { from, to } = this.view.viewport
+        const composing = this.view.composing
+        const previous = this.view.state.field(viewInfoField)
+        if (previous.from === from && previous.to === to && previous.composing === composing) return
+        this.view.dispatch({ effects: setViewInfo.of({ from, to, composing }) })
       })
     }
 
     destroy(): void {
-      this.destroyed = true
-      editorView = null
+      if (this.frame) cancelAnimationFrame(this.frame)
     }
+  }, {
+    eventObservers: {
+      compositionend() { this.schedule() },
+    },
   })
   return [viewInfoField, blocksField, widgetsField, EditorView.decorations.from(widgetsField), viewportPlugin]
 }

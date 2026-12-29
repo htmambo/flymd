@@ -59,11 +59,21 @@ export class Cm6ModeHost {
   }
 
   static async create(deps: Cm6ModeHostDeps): Promise<Cm6ModeHost> {
+    return Cm6ModeHost.mount(deps)
+  }
+
+  // 动态导入完成并确认标签仍有效后，同步挂载并交给调用方，避免跨微任务提交旧文档。
+  static mount(deps: Cm6ModeHostDeps): Cm6ModeHost {
     const root = document.createElement('div')
     root.id = 'md-cm6-root'
     root.className = 'cm6-editor-host'
     deps.container.appendChild(root)
-    return new Cm6ModeHost(root, deps.editor, deps.extensions)
+    try {
+      return new Cm6ModeHost(root, deps.editor, deps.extensions)
+    } catch (error) {
+      root.remove()
+      throw error
+    }
   }
 
   get isComposing(): boolean {

@@ -130,6 +130,64 @@ describe('VirtualPreview', () => {
     expect(host.querySelector('.virtual-preview-content')?.textContent).toContain('段落 81')
   })
 
+  it('平滑滚动容器中即时挂载远处的查找结果和标题，保留原滚动设置', async () => {
+    scroller.style.scrollBehavior = 'smooth'
+    let top = 0
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => top,
+      set: value => { if (scroller.style.scrollBehavior === 'auto') top = value },
+    })
+    const raw = '# 开头\n\n' + '正文\n\n'.repeat(500) + '## 末尾目标'
+    await renderer.setDocument(await createMarkdownBlockModel(raw, md))
+    expect((await renderer.find('末尾目标', false, true)).found).toBe(true)
+    expect(window.getSelection()?.toString()).toBe('末尾目标')
+    expect((await renderer.scrollToHeading('开头'))?.textContent?.trim()).toBe('开头')
+    expect(scroller.style.scrollBehavior).toBe('smooth')
+  })
+
+  it('同块内跨节点查找按顺序选中，切换大小写后重新计数且支持反向查找', async () => {
+    await renderer.setDocument(await createMarkdownBlockModel('Alpha alpha **alpha**', md))
+    const selection = window.getSelection()!
+    expect(await renderer.find('alpha', false, true)).toEqual({ found: true, total: 3, index: 0 })
+    expect(selection.toString()).toBe('Alpha')
+    await renderer.find('alpha', false, true)
+    expect(selection.anchorOffset).toBe(6)
+    expect(await renderer.find('alpha', true, false)).toEqual({ found: true, total: 2, index: 1 })
+    expect(selection.anchorNode?.parentElement?.tagName).toBe('STRONG')
+    await renderer.find('alpha', true, false)
+    expect(selection.anchorOffset).toBe(6)
+  })
+
+  it('迟到的查找不能覆盖新词的选区和滚动位置', async () => {
+    const raw = '新词\n\n' + '正文\n\n'.repeat(400) + '旧词'
+    await renderer.setDocument(await createMarkdownBlockModel(raw, md))
+    const old = renderer.find('旧词', true, true)
+    const current = renderer.find('新词', true, true)
+    await Promise.all([old, current])
+    expect(window.getSelection()?.toString()).toBe('新词')
+    expect(scroller.scrollTop).toBe(0)
+  })
+
+  it('滚动后补挂相邻段落时保留仍在视口内的选区', async () => {
+    const raw = Array.from({ length: 500 }, (_, i) => '文本 ' + i).join('\n\n')
+    await renderer.setDocument(await createMarkdownBlockModel(raw, md))
+    await renderer.find('文本 250', true, true)
+    const first = host.querySelector('.virtual-block')
+    scroller.scrollTop -= 300
+    await (renderer as any).render()
+    expect(host.querySelector('.virtual-block')).not.toBe(first)
+    expect(window.getSelection()?.toString()).toBe('文本 250')
+  })
+
+  it('清空查找词后取消未完成的选择，再次查找从第一项开始', async () => {
+    await renderer.setDocument(await createMarkdownBlockModel('开头\n\n' + '正文\n\n'.repeat(400) + '文末 文末', md))
+    const pending = renderer.find('文末', true, true)
+    renderer.resetFind()
+    expect((await pending).found).toBe(false)
+    expect(window.getSelection()?.toString()).toBe('')
+    expect((await renderer.find('文末', true, true)).index).toBe(0)
+  })
+
   it('跨块复制使用原始 Markdown，全选复制保持全文', async () => {
     const source = '第一块\n\n第二块\n\n第三块'
     await renderer.setDocument(await createMarkdownBlockModel(source, md))
@@ -194,6 +252,22 @@ describe('VirtualPreview', () => {
     expect(host.textContent).toContain('5/5')
   })
 
+  it('超大块分页保留完整代理对，定位跨页词与后续同名词', async () => {
+    const raw = '字'.repeat(65535) + '🌍标题' + '字'.repeat(210000) + '🌍标题'
+    await renderer.setDocument(await createMarkdownBlockModel(raw, md))
+    const pre = host.querySelector('pre')!
+    expect(pre.textContent).toBe('字'.repeat(65535))
+    const first = pre.textContent
+    host.querySelector<HTMLButtonElement>('button:last-child')!.click()
+    expect(pre.textContent?.startsWith('🌍标题')).toBe(true)
+    expect(first + pre.textContent!).toBe(raw.slice(0, 131072))
+    await renderer.find('字🌍标题', true, true)
+    expect(window.getSelection()?.toString()).toBe('字🌍标题')
+    expect(await renderer.find('🌍标题', true, false)).toEqual({ found: true, total: 2, index: 1 })
+    expect(host.textContent).toContain('5/5')
+    expect(window.getSelection()?.toString()).toBe('🌍标题')
+  })
+
   it('滚动定位计入 meta 高度', async () => {
     const source = Array.from({ length: 80 }, (_, i) => `段落 ${i}`).join('\n\n')
     await renderer.setDocument(await createMarkdownBlockModel(source, md))
@@ -206,6 +280,82 @@ describe('VirtualPreview', () => {
   it('脚注尾块提供独立映射根，不要求它位于视口内', async () => {
     await renderer.setDocument(await createMarkdownBlockModel('脚注[^a]\n\n[^a]: 内容', md))
     expect(renderer.currentFootnoteRoot?.querySelector('.footnotes')).not.toBeNull()
+  })
+
+  it('等待脚注消毒时同一区间再刷新，仍增强已挂载的内容一次', async () => {
+    renderer.destroy()
+    const model = await createMarkdownBlockModel('脚注[^a]\n\n[^a]: 内容', md)
+    let enhancements = 0
+    renderer = new VirtualPreview(scroller, host, {
+      md,
+      sanitize: async html => {
+        // 可见块提交后还要单独消毒脚注，此时同文刷新会命中已挂载区间。
+        if (host.querySelector('.virtual-block')) await renderer.setDocument(model)
+        return html
+      },
+      enhance: () => { enhancements++ },
+    })
+    await renderer.setDocument(model)
+    expect(renderer.currentFootnoteRoot?.querySelector('.footnotes')).not.toBeNull()
+    expect(enhancements).toBe(1)
+  })
+
+  it('合并同区间补块，反向跳转废弃旧请求，同文重开更换加载器', async () => {
+    const source = Array.from({ length: 500 }, (_, i) => '块' + i).join('\n\n')
+    const model = await createMarkdownBlockModel(source, md)
+    await renderer.setDocument(model)
+    let complete!: (value: boolean) => void
+    let calls = 0
+    model.loadBlocks = () => {
+      calls++
+      return new Promise(resolve => { complete = resolve })
+    }
+    const old = renderer.scrollToBlock(450)
+    const repeated = renderer.scrollToBlock(450)
+    expect(calls).toBe(1)
+    expect((await renderer.scrollToBlock(0))?.textContent?.trim()).toBe('块0')
+    complete(true)
+    expect(await Promise.all([old, repeated])).toEqual([null, null])
+    expect(host.textContent).not.toContain('块450')
+    const next = await createMarkdownBlockModel(source, md)
+    next.loadBlocks = async () => true
+    await renderer.setDocument(next)
+    expect((await renderer.scrollToSourceLine(899))?.textContent?.trim()).toBe('块450')
+    expect(calls).toBe(1)
+  })
+
+  it('按块内比例定位，空白指向下一块，脚注定义不干扰正文顺序', async () => {
+    const source = '引用[^a]\n\n[^a]: 脚注\n\n' + '段落\n\n'.repeat(100) + '甲\n乙\n丙\n\n尾部'
+    const model = await createMarkdownBlockModel(source, md)
+    await renderer.setDocument(model)
+    expect((await renderer.scrollToSourceLine(203))?.textContent).toContain('甲')
+    const start = scroller.scrollTop
+    await renderer.scrollToSourceLine(205.5)
+    expect(scroller.scrollTop - start).toBeCloseTo(model.blocks[101].estimatedHeight / 2)
+    expect((await renderer.scrollToSourceLine(208))?.textContent).toContain('尾部')
+    await renderer.scrollToBoundary('start')
+    expect(scroller.scrollTop).toBe(0)
+  })
+
+  it('扣除 YAML 头部后按原文位置同步超大块的页码，页内滚动复用文本节点', async () => {
+    const header = '---\ntitle: 示例\n---\n\n'
+    const body = '起点' + '甲'.repeat(200000) + '\n中间' + '乙'.repeat(80000) + '终点'
+    const originalSource = header + body
+    await renderer.setDocument(await createMarkdownBlockModel(body, md, { originalSource, originalLineOffset: 4 }))
+    const page = host.querySelector('pre')!
+    await renderer.scrollToOriginalOffset(originalSource.indexOf('中间'))
+    expect(page.textContent).toContain('中间')
+    const before = page.firstChild
+    await renderer.scrollToSourceLine(1.2)
+    expect(page.firstChild).toBe(before)
+    await renderer.scrollToBoundary('end')
+    expect(page.textContent).toContain('终点')
+    await renderer.scrollToBoundary('start')
+    expect(page.textContent).toContain('起点')
+    await renderer.scrollToOriginalOffset(originalSource.indexOf('终点'))
+    expect(page.textContent).toContain('终点')
+    await renderer.scrollToOriginalOffset(0)
+    expect(page.textContent).toContain('起点')
   })
 
   it('销毁后使异步代次失效并移除 DOM', async () => {

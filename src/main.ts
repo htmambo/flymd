@@ -720,8 +720,6 @@ let _suppressRecentPush = false
 // 注：批量还原的"跳过逐文件预览渲染/刷面板"语义已迁移为 openFile2(p, { quiet: true })
 // 显式参数（替代此前的全局 _batchRestoringTabs 标志），避免隐式副作用。
 let _batchOpenWantsWysiwyg = false
-// perf 批次 I：批量打开收尾时的超大文档守卫只拦**自动**启用；
-// 用户手动切换走 setWysiwygEnabled，不经过批量收尾路径。
 // 启动早期（插件运行时/ASP 规则尚未注册）被跳过的 Office 文档路径，
 // 待 Word 预览扩展注册完成后由 ric 初始化块补打开。防止二进制 docx 被当纯文本渲染。
 let _pendingOfficeOpenRetry: string | null = null
@@ -1757,6 +1755,7 @@ function setPreviewKind(kind: 'md' | 'pdf') {
     mdHost.style.display = ''
     pdfHost.style.display = 'none'
   } else {
+    closeReadingPreview()
     mdHost.style.display = 'none'
     pdfHost.style.display = ''
   }
@@ -1833,6 +1832,7 @@ try {
 } catch {}
 // 任务列表：扫描与回写（阅读模式）
 let _taskMapLast: Array<{ line: number; ch: number }> = []
+let _taskSourceLast = ''
 let _taskEventsBound = false
 let _calloutFoldEventsBound = false
 let _calloutCopyEventsBound = false
@@ -1860,10 +1860,13 @@ function onTaskCheckboxChange(ev: Event) {
     if (!(el.classList && el.classList.contains('task-list-item-checkbox'))) return
     const id = Number((el as any).dataset?.taskId ?? -1)
     if (!Number.isFinite(id) || id < 0) return
-    const map = _taskMapLast || []
-    const m = map[id]
-    if (!m) return
+    const m = _taskMapLast[id]
     const content = String((editor as HTMLTextAreaElement).value || '')
+    // 源码修改到下一次预览挂载之间，旧复选框的行号可能已经失效。
+    if (!m || _taskSourceLast !== content) {
+      ev.preventDefault()
+      return
+    }
     const lines = content.split('\n')
     const ln = lines[m.line] || ''
     const idx = m.ch >>> 0
@@ -1871,8 +1874,10 @@ function onTaskCheckboxChange(ev: Event) {
     const before = ln.slice(0, idx)
     const after = ln.slice(idx + 1)
     const nextCh = el.checked ? 'x' : ' '
+    if (ln[idx] === nextCh) return
     lines[m.line] = before + nextCh + after
-    ;(editor as HTMLTextAreaElement).value = lines.join('\n')
+    _taskSourceLast = lines.join('\n')
+    editor.value = _taskSourceLast
     dirty = true
     try { titlebarStatusApi?.refreshTitle(); titlebarStatusApi?.refreshStatus() } catch {}
     // 立即更新删除线样式（无需等待 renderPreview）
@@ -2138,6 +2143,8 @@ async function buildWysiwygV2FromTextarea(): Promise<HTMLDivElement | null> {
 }
 
 type SetWysiwygOptions = {
+  // 打开时已按偏好判定 CM6，复用同一份体积数据并恢复文档选区。
+  cm6Size?: ReturnType<typeof autoWysiwygBlockedBySize>
   // 打开文档后的自动切换：先在后台创建编辑器，准备好再一次性切入，避免“源码闪一下”
   background?: boolean
   // 后台任务完成前可能已经打开了另一个文档；此时不允许提交 UI 切换
@@ -2149,6 +2156,21 @@ type SetWysiwygOptions = {
 }
 
 let _cm6Host: Cm6ModeHost | null = null
+let _cm6Request = 0
+
+function currentEditorGuard() {
+  const openSeq = _autoWysiwygAfterOpenSeq
+  const tabId = tabManager.getActiveTabId()
+  const path = currentFilePath
+  const initialMode = mode
+  return () => openSeq === _autoWysiwygAfterOpenSeq && tabId === tabManager.getActiveTabId()
+    && path === currentFilePath && mode === initialMode && !wysiwyg
+}
+
+function cm6TargetSize() {
+  const size = autoWysiwygBlockedBySize()
+  return resolveEditorEngine(size, getLargeDocEnginePreference()) === 'cm6' ? size : null
+}
 
 function isCm6Active(): boolean {
   return !!_cm6Host
@@ -2167,7 +2189,7 @@ function isCm6LivePreviewEnabled(): boolean {
   try { return localStorage.getItem('flymd:cm6LivePreview') !== 'false' } catch { return true }
 }
 
-async function enableCm6Mode(notifyLargeDocument: boolean): Promise<void> {
+async function enableCm6Mode(size: ReturnType<typeof autoWysiwygBlockedBySize>, shouldCommit: () => boolean, restoreSelection: boolean): Promise<void> {
   const started = performance.now()
   const container = document.querySelector('.container') as HTMLDivElement | null
   if (!container) throw new Error('CM6 宿主容器不存在')
@@ -2175,6 +2197,7 @@ async function enableCm6Mode(notifyLargeDocument: boolean): Promise<void> {
     import('./modes/cm6ModeHost'),
     import('./modes/cm6LivePreview'),
   ])
+  if (!shouldCommit()) return
   const livePreview = isCm6LivePreviewEnabled() ? createCm6LivePreview({
     render: async (element, kind, source) => {
       if (kind === 'mermaid') {
@@ -2192,7 +2215,8 @@ async function enableCm6Mode(notifyLargeDocument: boolean): Promise<void> {
       }
     },
   }) : []
-  _cm6Host = await Cm6ModeHost.create({ container, editor, extensions: livePreview })
+  _cm6Host = Cm6ModeHost.mount({ container, editor, extensions: livePreview })
+  if (restoreSelection && editor.selectionEnd) _cm6Host.setSelection(editor.selectionStart, editor.selectionEnd)
   wysiwyg = true
   wysiwygV2Active = false
   mode = 'edit'
@@ -2203,12 +2227,11 @@ async function enableCm6Mode(notifyLargeDocument: boolean): Promise<void> {
   try { updateChromeColorsForMode('wysiwyg') } catch {}
   try { applyLibraryLayout() } catch {}
   try { rescanScrollContainers() } catch {}
-  try { titlebarStatusApi?.restoreScrollPosition(3, 100) } catch {}
+  try { _cm6Host.focus() } catch {}
   try { titlebarStatusApi?.syncToggleButton() } catch {}
   try { window.dispatchEvent(new CustomEvent('flymd:mode:changed', { detail: { wysiwyg, engine: 'cm6' } })) } catch {}
-  const size = autoWysiwygBlockedBySize()
   try { logInfo('[CM6] 流畅编辑模式已启用', { 耗时ms: Math.round(performance.now() - started), 字节: size.bytes, 行数: size.lines, 路径: currentFilePath || '' }) } catch {}
-  if (notifyLargeDocument) notifyOversizedDocSkipped(size.bytes, size.lines)
+  if (size.blocked) notifyOversizedDocSkipped(size.bytes, size.lines)
 }
 
 function destroyCm6Mode(): void {
@@ -2222,6 +2245,8 @@ function destroyCm6Mode(): void {
 
 async function setWysiwygEnabled(enable: boolean, opts?: SetWysiwygOptions) {
   try {
+    if (enable && opts?.shouldCommit && !opts.shouldCommit()) return
+    const request = ++_cm6Request
     // Office 转换预览标签锁定阅读模式：禁止进入所见（编辑态）。
     // 覆盖 Ctrl+W / 模式菜单"所见"项 / btn-wysiwyg / 打开后自动开所见 / TabManager 恢复所见。
     // 退出所见（enable=false）始终允许。
@@ -2235,14 +2260,22 @@ async function setWysiwygEnabled(enable: boolean, opts?: SetWysiwygOptions) {
       else return
     }
     if (enable && !opts?.forceMilkdown) {
-      const size = autoWysiwygBlockedBySize()
-      const engine = resolveEditorEngine(size, getLargeDocEnginePreference())
-      if (engine === 'cm6') {
+      const size = opts?.cm6Size ?? cm6TargetSize()
+      if (size) {
+        const isCurrent = opts?.shouldCommit ?? currentEditorGuard()
+        const shouldCommit = () => request === _cm6Request && isCurrent()
         try {
-          await enableCm6Mode(size.blocked)
+          await enableCm6Mode(size, shouldCommit, !!opts?.cm6Size)
         } catch (e) {
+          if (!shouldCommit()) return
           try { destroyCm6Mode() } catch {}
           wysiwyg = false
+          mode = 'edit'
+          preview.classList.add('hidden')
+          editor.disabled = false
+          editor.focus()
+          titlebarStatusApi?.syncToggleButton()
+          window.dispatchEvent(new CustomEvent('flymd:mode:changed', { detail: { mode, wysiwyg } }))
           try { logWarn('[CM6] 启用失败，回退源码模式', { err: String(e) }) } catch {}
           try { NotificationManager.show('plugin-error', '流畅编辑模式启用失败，已回退源码模式') } catch {}
         }
@@ -3003,6 +3036,22 @@ async function timedStep<T>(label: string, fn: () => Promise<T> | T): Promise<T>
 
 let _renderPreviewTimer: number | null = null
 
+function cancelReadingPreview() {
+  if (_renderPreviewTimer !== null) window.clearTimeout(_renderPreviewTimer)
+  _renderPreviewTimer = null
+  _renderPreviewSeq++
+  cancelPendingPreview?.()
+  preview.classList.remove('rendering')
+}
+
+function closeReadingPreview() {
+  cancelReadingPreview()
+  _taskMapLast = []
+  _taskSourceLast = ''
+  _virtualPreview?.destroy()
+  _virtualPreview = null
+}
+
 // 防抖调度预览渲染：快速连续输入/粘贴时只触发一次
 function scheduleRenderPreview(opts?: RenderPreviewOptions): void {
   try {
@@ -3031,16 +3080,24 @@ let _virtualPreview: VirtualPreview | null = null
 let _virtualPreviewCache: MarkdownBlockModelCache | null = null
 let cancelPendingPreview: (() => void) | undefined
 function releasePreviewCache() {
-  cancelPendingPreview?.()
+  // 切换库后仍可继续阅读当前文档；随文档版本持有的线程由切页或退出预览释放。
   _virtualPreviewCache?.clear()
 }
 tabManager.addEventListener(event => {
   if (event.type === 'tab-closed') _virtualPreviewCache?.clear()
 })
 window.addEventListener('flymd:library:changed', releasePreviewCache)
-let _virtualFindTotal = 0
+let _virtualFindTotal: number | null = null
 let _virtualFindIndex = -1
 let _virtualFindRequestSeq = 0
+
+function clearVirtualFindResult() {
+  _virtualFindRequestSeq++
+  _virtualFindTotal = null
+  _virtualFindIndex = -1
+  const label = document.getElementById('find-count')
+  if (label) label.textContent = ''
+}
 
 function getReadingRendererPreference(): 'virtual' | 'legacy' {
   try { return localStorage.getItem('flymd:readingRenderer') === 'legacy' ? 'legacy' : 'virtual' } catch { return 'virtual' }
@@ -3052,12 +3109,14 @@ function isVirtualPreviewActive(): boolean {
 
 try { (window as any).flymdIsVirtualPreview = isVirtualPreviewActive } catch {}
 try {
-  ;(window as any).flymdVirtualPreviewScrollToOffset = async (offset: number) => {
+  ;(window as any).flymdVirtualPreviewScrollToLine = (line: number | 'start' | 'end') => {
     const model = _virtualPreview?.currentModel
-    if (!model || !Number.isFinite(offset)) return null
-    const line = String(model.originalSource.slice(0, Math.max(0, offset))).split('\n').length - 1
-    return await _virtualPreview?.scrollToSourceLine(Math.max(0, line - model.originalLineOffset))
+    if (!model || !_virtualPreview?.isActive) return false
+    if (typeof line === 'number') void _virtualPreview.scrollToSourceLine(Math.max(0, line - model.originalLineOffset))
+    else void _virtualPreview.scrollToBoundary(line)
+    return true
   }
+  ;(window as any).flymdVirtualPreviewScrollToOffset = async (offset: number) => _virtualPreview?.scrollToOriginalOffset(offset) ?? null
   ;(window as any).flymdVirtualPreviewScrollToAnchor = async (id: string) => {
     return await _virtualPreview?.scrollToAnchor(normalizePreviewAnchorText(id))
   }
@@ -3088,7 +3147,11 @@ async function renderVirtualPreview(
       const parsed = await scheduler.parsePreview(raw, md!, { originalSource, originalLineOffset })
       if (!parsed || seq !== _renderPreviewSeq || editor.value !== originalSource) return true
       model = parsed
-      _virtualPreviewCache.set(raw, model)
+      // Worker 加载器只在当前会话中有效，复用由调度器负责。
+      if (model.loadBlocks) _virtualPreviewCache.clear()
+      else _virtualPreviewCache.set(raw, model)
+    } else {
+      cancelPendingPreview?.()
     }
     if (model.requiresLegacy) return false
     if (seq !== _renderPreviewSeq) return true
@@ -3097,12 +3160,16 @@ async function renderVirtualPreview(
       _virtualPreview = new Renderer(preview, mdHost, {
         md: md!,
         sanitize: sanitizePreviewHtml,
-        enhance: async (root, _model, _generation) => {
+        onDocumentChange: clearVirtualFindResult,
+        enhance: async (root, model) => {
           try { await renderMermaidIn(root) } catch {}
+          if (_virtualPreview?.currentModel !== model) return
           try { await decorateCodeBlocks(root) } catch {}
+          if (_virtualPreview?.currentModel !== model) return
           try { void renderKatexPlaceholders(root, false, _renderPreviewSeq) } catch {}
           try {
             const footnoteMod = await import('./plugins/markdownItFootnote')
+            if (_virtualPreview?.currentModel !== model) return
             const enhance = (footnoteMod as any).enhanceFootnotes as ((root: HTMLElement, mapRoot?: HTMLElement | null) => void) | undefined
             if (typeof enhance === 'function') enhance(root, _virtualPreview?.currentFootnoteRoot)
           } catch {}
@@ -3120,6 +3187,7 @@ async function renderVirtualPreview(
       try { injectPreviewMeta(metaHost as HTMLDivElement, previewMeta, { metadataLabels: previewMetaLabels, currentFilePath }) } catch {}
     }
     _taskMapLast = hasTaskListCandidate(originalSource) ? scanTaskList(originalSource) : []
+    _taskSourceLast = _taskMapLast.length ? originalSource : ''
     if (!_taskEventsBound) {
       try { preview.addEventListener('click', onTaskCheckboxChange as any, true); preview.addEventListener('change', onTaskCheckboxChange, true) } catch {}
       _taskEventsBound = true
@@ -3133,6 +3201,7 @@ async function renderVirtualPreview(
     }
     return true
   } catch (e) {
+    if (seq !== _renderPreviewSeq) return true
     try { logWarn('[渲染] 视口预览失败，回退整篇渲染', { err: String(e) }) } catch {}
     try { _virtualPreview?.destroy() } catch {}
     _virtualPreview = null
@@ -3140,10 +3209,24 @@ async function renderVirtualPreview(
   }
 }
 
+async function preparePreviewSource(source: string) {
+  const { body, frontMatter } = splitYamlFrontMatter(source)
+  const removed = source.slice(0, source.length - body.length)
+  const originalLineOffset = removed ? removed.split('\n').length - 1 : 0
+  let previewMeta = null
+  let previewMetaLabels: MetadataLabelMap | null = null
+  if (frontMatter) {
+    try {
+      previewMeta = (await import('./core/frontMatterMeta')).parseFrontMatterMeta(frontMatter)
+      if (previewMeta) previewMetaLabels = (await getActiveLibrary())?.metadataLabels || null
+    } catch {}
+  }
+  return { body, originalLineOffset, previewMeta, previewMetaLabels }
+}
+
 // 渲染预览（带安全消毒）
 async function renderPreview(opts?: RenderPreviewOptions) {
   const seq = ++_renderPreviewSeq
-  cancelPendingPreview?.()
   // perf 批次 H：入口段（caret 注入/front matter/ensureRenderer）从函数顶部起算
   const _fnStart = performance.now()
   _nudgedCaretForThisRender = false
@@ -3155,8 +3238,9 @@ async function renderPreview(opts?: RenderPreviewOptions) {
   try { if ((currentFilePath || '').toLowerCase().endsWith('.pdf')) return } catch {}
   // perf 批次 H：纯编辑模式（未开分屏预览）时预览面板不可见——623KB 文档单次渲染
   // ~4.6s，编辑期间每个击键都全量渲染纯属浪费（真机实测：编辑模式 20 秒内 13 次
-  // 连续渲染）。跳过渲染，大纲改走源码路径更新；切到阅读/分屏时照常全量渲染。
-  if (mode === 'edit' && !(window as any).flymdGetSplitPreviewEnabled?.() && !opts?.forPrint) {
+  // 连续渲染）。跳过渲染，大纲改走源码路径更新。
+  const split = mode === 'edit' && !!(window as any).flymdGetSplitPreviewEnabled?.()
+  if (mode === 'edit' && !split && !opts?.forPrint) {
     try { outlineApi?.scheduleOutlineUpdateFromSource() } catch {}
     try { logDebug('[renderPreview] 纯编辑模式跳过渲染') } catch {}
     return
@@ -3276,33 +3360,23 @@ async function renderPreview(opts?: RenderPreviewOptions) {
       } catch {}
     }
   } catch {}
-  // 阅读模式/所见模式预览：渲染时剥离 YAML Front Matter，仅显示正文；若存在 Front Matter，则解析用于预览元数据条
-  let previewMeta: any | null = null
-  let previewMetaLabels: MetadataLabelMap | null = null
-  let originalLineOffset = 0
-  try {
-    const beforeSplit = raw
-    const r = splitYamlFrontMatter(raw)
-    // js-yaml 依赖方,动态 import 避免进入入口静态闭包(NFR-2)
-    previewMeta = (await import('./core/frontMatterMeta')).parseFrontMatterMeta(r.frontMatter)
-    raw = r.body
-    const removed = beforeSplit.slice(0, Math.max(0, beforeSplit.length - raw.length))
-    originalLineOffset = removed ? removed.split('\n').length - 1 : 0
-  } catch {}
-  try {
-    if (previewMeta) previewMetaLabels = (await getActiveLibrary())?.metadataLabels || null
-  } catch {}
-  if (!opts?.forPrint && !wysiwyg && mode === 'preview' && getReadingRendererPreference() === 'virtual') {
+  const { body, previewMeta, previewMetaLabels, originalLineOffset } = await preparePreviewSource(raw)
+  raw = body
+  if (seq !== _renderPreviewSeq) return
+  if (!opts?.forPrint && !wysiwyg && (mode === 'preview' || split) && getReadingRendererPreference() === 'virtual') {
     try { preview.classList.add('rendering') } catch {}
     const handled = await renderVirtualPreview(raw, mdHost, seq, previewMeta, previewMetaLabels, originalLineOffset)
-    if (seq === _renderPreviewSeq) { try { preview.classList.remove('rendering') } catch {} }
+    if (seq !== _renderPreviewSeq) return
+    preview.classList.remove('rendering')
     if (handled) {
+      if (split) (window as any).flymdSyncSplitPreview?.()
       try { if (!(renderPreview as any)._firstDone) { (renderPreview as any)._firstDone = true; logInfo('打点:首次预览完成') } } catch {}
       return
     }
-    try { _virtualPreview?.destroy() } catch {}
-    _virtualPreview = null
   }
+  cancelPendingPreview?.()
+  _virtualPreview?.destroy()
+  _virtualPreview = null
   // 虚拟预览在实际解析的线程按需加载高亮库，传统预览与打印在这里加载。
   try { await ensureHljsForSource(previewRendererDeps, raw) } catch {}
   if (seq !== _renderPreviewSeq) return
@@ -3325,6 +3399,7 @@ async function renderPreview(opts?: RenderPreviewOptions) {
   try { if (DEBUG_RENDER) console.log('Markdown 渲染后的 HTML 片段:', html.substring(0, 500)) } catch {}
 
   const safe = await sanitizePreviewHtml(html)
+  if (seq !== _renderPreviewSeq) return
   _msSanitize = Math.round(performance.now() - _tSeg)
   _tSeg = performance.now()
   // WYSIWYG 防闪烁：使用离屏容器完成 Mermaid 替换后一次性提交
@@ -3335,7 +3410,9 @@ async function renderPreview(opts?: RenderPreviewOptions) {
     buf.innerHTML = safe
     ensurePreviewHeadingIds(buf)
     // KaTeX 渲染放到 DOM 提交之后，并使用时间切片避免长任务卡死（见 renderKatexPlaceholders）。
-    // 任务列表映射与事件绑定（仅阅读模式）
+    try { await renderMermaidIn(buf) } catch {}
+    if (seq !== _renderPreviewSeq) return
+    // 任务列表映射与事件绑定（阅读和源码分屏）
     try {
       if (!wysiwyg) {
         const _rawForTasks = (editor as HTMLTextAreaElement).value
@@ -3344,12 +3421,12 @@ async function renderPreview(opts?: RenderPreviewOptions) {
         const boxes = Array.from(buf.querySelectorAll('input.task-list-item-checkbox')) as HTMLInputElement[]
         boxes.forEach((el, i) => { try { (el as HTMLInputElement).setAttribute('type','checkbox') } catch {}; try { (el as any).dataset.taskId = String(i) } catch {} })
         _taskMapLast = taskMapNow
+        _taskSourceLast = taskMapNow.length ? _rawForTasks : ''
         if (!_taskEventsBound) { try { preview.addEventListener('click', onTaskCheckboxChange as any, true); preview.addEventListener('change', onTaskCheckboxChange, true) } catch {} ; _taskEventsBound = true }
         if (!_calloutFoldEventsBound) { try { preview.addEventListener('click', onCalloutFoldClick as any, true) } catch {} ; _calloutFoldEventsBound = true }
         if (!_calloutCopyEventsBound) { try { preview.addEventListener('click', onCalloutCopyClick as any, true) } catch {} ; _calloutCopyEventsBound = true }
       }
     } catch {}
-    try { await renderMermaidIn(buf) } catch {}
     _msMermaid = Math.round(performance.now() - _tSeg)
     _tSeg = performance.now()
     // 一次性替换预览 DOM
@@ -3383,6 +3460,8 @@ async function renderPreview(opts?: RenderPreviewOptions) {
       try { outlineApi.renderOutlinePanel() } catch {}
     } catch {}
   } catch {} finally { try { if (seq === _renderPreviewSeq) preview.classList.remove('rendering') } catch {} }
+  if (seq !== _renderPreviewSeq) return
+  if (split) (window as any).flymdSyncSplitPreview?.()
   // 外链安全属性 + 本地图片处理：已抽到 core/previewDomEnhance（perf 批次 G），
   // wysiwyg 光标 nudging 依赖本文件状态，经 onImageRendered 回调留在本文件
   enhancePreviewLinks(mdHost, { currentFilePath })
@@ -4148,6 +4227,8 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
     const wasWysiwyg = !!wysiwyg
     // 递增序号：用于取消过期的“打开后自动切所见”后台任务
     const openSeq = ++_autoWysiwygAfterOpenSeq
+    const openTabId = tabManager.getActiveTabId()
+    const isCurrentOpen = () => openSeq === _autoWysiwygAfterOpenSeq && openTabId === tabManager.getActiveTabId()
 
     // 检查“默认所见模式”设置，并结合之前是否处于所见模式，决定打开后是否应处于所见
     let wysiwygDefault = false
@@ -4155,10 +4236,6 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
       const WYSIWYG_DEFAULT_KEY = 'flymd:wysiwyg:default'
       wysiwygDefault = localStorage.getItem(WYSIWYG_DEFAULT_KEY) === 'true'
     } catch {}
-    const shouldEnableWysiwyg = wysiwygDefault || wasWysiwyg
-    // perf 批次 I：所有**自动**启用都受超大文档阈值限制（无论来源是"默认所见偏好"
-    // 还是"上次就处于所见模式"）——Editor.create 的同步阻塞与触发来源无关。
-    // 用户手动切换走 setWysiwygEnabled，不经过下面的守卫。
     // Office 转换预览副本（doc/docx 的临时 md）：强制阅读模式，
     // 两个 bypass 在此收敛——"默认源码模式"打开后落编辑、默认所见/打开前所见自动开所见
     const officePreviewTab = isOfficePreviewCachePath(selectedPath)
@@ -4260,31 +4337,41 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
         throw e
       }
     }
+    if (!isCurrentOpen()) return
+    const autoEdit = (wysiwygDefault || wasWysiwyg) && !officePreviewTab
+    // 取消新建标签时排入的刷新，在写入新内容前退出旧编辑器，避免它在同步库根时回写旧文档。
+    cancelReadingPreview()
+    if (autoEdit || wysiwyg) {
+      // 直达编辑器时不再渲染中间预览，释放上一文档的 DOM 与查找索引。
+      _virtualPreview?.destroy()
+      _virtualPreview = null
+      document.getElementById('preview-md-host')?.replaceChildren()
+      clearVirtualFindResult()
+      mode = 'preview'
+      preview.classList.remove('hidden')
+      if (wysiwyg) await setWysiwygEnabled(false)
+      if (!isCurrentOpen()) return
+    }
     editor.value = content
     currentFilePath = selectedPath
+    const isCurrentDocument = () => isCurrentOpen() && currentFilePath === selectedPath
     dirty = false
     await syncTemporaryLibraryRootForOpenedPath(selectedPath)
+    if (!isCurrentDocument()) return
     titlebarStatusApi?.refreshTitle()
     titlebarStatusApi?.refreshStatus()
 
     // 注册激活标签到外部变更监听
     try { extWatcherIntegration?.registerFor(currentFilePath) } catch (e) { console.warn('[extWatcher] registerFor failed', e) }
 
-    // 若打开前处于所见模式：先退出所见，但强制落到“预览”而不是“源码”，避免用户看到一次源码闪烁
-    if (wasWysiwyg) {
-      try { mode = 'preview' } catch {}
-      try { preview.classList.remove('hidden') } catch {}
-      try { await setWysiwygEnabled(false) } catch {}
-    }
-
-    // 打开后视图策略：若最终会进入所见，则中间态强制用预览（更接近所见，且不会露出 textarea）
-    if (shouldEnableWysiwyg && !officePreviewTab) {
+    const cm6Size = autoEdit && !opts?.quiet ? cm6TargetSize() : null
+    if (autoEdit) {
       // quiet（批量还原）期间只做标记，等批量结束统一为最终激活标签切入所见
       if (opts?.quiet) { _batchOpenWantsWysiwyg = true }
-      mode = 'preview'
-      try { preview.classList.remove('hidden') } catch {}
-      // quiet 期间跳过逐文件渲染：只有最终激活标签需要渲染，批量结束后统一补一次
-      if (!opts?.quiet) {
+      // textarea 赋值后光标默认落在末尾。无位置记录时从文首进入 CM6。
+      if (cm6Size || opts?.quiet) editor.setSelectionRange(0, 0)
+      // 仅 Milkdown 预热期间需要先展示阅读预览。
+      if (!opts?.quiet && !cm6Size) {
         try { await renderPreview() } catch (e) { try { showError('预览渲染失败', e) } catch {} }
       }
       try { titlebarStatusApi?.syncToggleButton() } catch {}
@@ -4298,17 +4385,23 @@ async function openFile2(preset?: unknown, opts?: { quiet?: boolean }) {
     }
 
     // 恢复上次阅读/编辑位置（编辑器光标/滚动与预览滚动）
+    if (!isCurrentDocument()) return
+    const shouldCommit = () => isCurrentDocument() && mode === 'preview' && !wysiwyg
     await restoreDocPosIfAny(selectedPath)
+    if (!isCurrentDocument()) return
 
     // 默认所见/上次所见：后台无感切入（准备好再一次性切换）
     // quiet 期间跳过：逐文件定时器只会相互取消，批量结束后对最终激活文档统一补一次
-    if (!opts?.quiet && shouldEnableWysiwyg && !officePreviewTab && !wysiwyg) {
+    if (cm6Size) {
+      await setWysiwygEnabled(true, { cm6Size, shouldCommit })
+      if (!isCurrentDocument()) return
+    } else if (!opts?.quiet && autoEdit && !wysiwyg) {
       setTimeout(() => {
         void (async () => {
           try {
             await setWysiwygEnabled(true, {
               background: true,
-              shouldCommit: () => _autoWysiwygAfterOpenSeq === openSeq && currentFilePath === selectedPath && !wysiwyg,
+              shouldCommit,
             })
           } catch (e) {
             console.error('[WYSIWYG] 打开文档后启用所见模式失败:', e)
@@ -4407,6 +4500,36 @@ async function saveFile() {
   }
 }
 
+// 导出使用独立的整篇快照，避免读取虚拟视口或被输入防抖、切页替换。
+async function withPrintPreview<T>(consume: (element: HTMLDivElement, path: string | null) => Promise<T>): Promise<T> {
+  const path = currentFilePath
+  const libraryRoot = getLibraryScope().root
+  const { body, previewMeta, previewMetaLabels } = await preparePreviewSource(editor.value)
+  await ensureRenderer()
+  await ensureHljsForSource(previewRendererDeps, body)
+  const element = document.createElement('div')
+  element.className = 'preview-body md-content'
+  element.innerHTML = await sanitizePreviewHtml(await renderMarkdownCore(body, md!))
+  ensurePreviewHeadingIds(element)
+  await renderMermaidIn(element)
+  injectPreviewMeta(element, previewMeta, { metadataLabels: previewMetaLabels, currentFilePath: path })
+  const host = document.createElement('div')
+  host.className = 'preview'
+  host.style.cssText = 'position:fixed;inset:0 auto auto 0;width:210mm;opacity:0;pointer-events:none;z-index:-1'
+  host.setAttribute('inert', '')
+  host.appendChild(element)
+  document.body.appendChild(host)
+  try {
+    await decorateCodeBlocks(element)
+    await renderKatexPlaceholders(element, true)
+    enhancePreviewLinks(element, { currentFilePath: path })
+    enhancePreviewImages(element, { currentFilePath: path, libraryRoot, forPrint: true })
+    return await consume(element, path)
+  } finally {
+    host.remove()
+  }
+}
+
 async function exportCurrentDocToPdf(target: string): Promise<void> {
   const out = String(target || '').trim()
   if (!out) throw new Error('导出 PDF 目标路径为空')
@@ -4426,19 +4549,12 @@ async function exportCurrentDocToPdf(target: string): Promise<void> {
     try { statusBar?.setMessage('正在导出 PDF...') } catch {}
 
     overlay.setSub('正在渲染预览…')
-    // 导出应当按打印语义渲染：不带所见模式的模拟光标/交互标记
-    await renderPreview({ forPrint: true })
-    overlay.appendLog('预览渲染完成')
-
-    const el = preview.querySelector('.preview-body') as HTMLElement | null
-    if (!el) throw new Error('未找到预览内容容器')
-
     const { exportPdf } = await import('./exporters/pdf')
     const fmt = (v: any) => {
       try { return typeof v === 'string' ? v : JSON.stringify(v) } catch { return String(v) }
     }
-    const bytes = await exportPdf(el, {
-      sourceFilePath: currentFilePath || undefined,
+    const bytes = await withPrintPreview((el, path) => exportPdf(el, {
+      sourceFilePath: path || undefined,
       cancelSource,
       onLog: (msg: string, data?: any) => overlay.appendLog(data != null ? (msg + ' ' + fmt(data)) : msg),
       onProgress: (p: any) => {
@@ -4450,7 +4566,7 @@ async function exportCurrentDocToPdf(target: string): Promise<void> {
           if (Number.isFinite(done) && Number.isFinite(total) && total > 0) overlay.setProgress(done, total)
         } catch {}
       },
-    })
+    }))
 
     overlay.setSub('正在写入文件…')
     await writeFile(out as any, bytes as any)
@@ -4479,9 +4595,6 @@ async function printCurrentDoc(): Promise<void> {
     statusBar?.setMessage('正在准备打印...')
   } catch {}
   try {
-    await renderPreview({ forPrint: true })
-    const el = preview.querySelector('.preview-body') as HTMLElement | null
-    if (!el) throw new Error('未找到预览内容容器')
     const { printElement } = await import('./core/print')
     const title = (() => {
       try {
@@ -4492,7 +4605,7 @@ async function printCurrentDoc(): Promise<void> {
         return document.title || '打印'
       }
     })()
-    await printElement(el, { title })
+    await withPrintPreview(el => printElement(el, { title }))
     try { statusBar?.setMessage('已打开打印') } catch {}
     setTimeout(() => { clearStatusMessage(); titlebarStatusApi?.refreshStatus() }, 2000)
   } catch (e) {
@@ -4528,24 +4641,17 @@ async function saveAs() {
           await exportCurrentDocToPdf(target)
         } else {
           statusBar?.setMessage('正在导出 ' + ext.toUpperCase() + '...');
-          // DOCX/WPS 同样按打印语义渲染，避免把所见模式的模拟光标导出进去
-          await renderPreview({ forPrint: true });
-          const el = preview.querySelector('.preview-body') as HTMLElement | null;
-          if (!el) throw new Error('未找到预览内容容器');
-          // 代码块缩放按钮是交互控件，不属于文档内容，导出前移除
-          try { el.querySelectorAll('.code-expand').forEach((n) => n.remove()) } catch {}
-          const html = el.outerHTML;
-          if (ext === 'docx') {
-            const { exportDocx } = await import('./exporters/docx');
-            const bytes = await exportDocx(el as any, {});
-            try { extWatcherIntegration?.beginSelfWriteCurrent(target) } catch {}
-            await writeFile(target as any, bytes as any);
-          } else {
-            const { exportWps } = await import('./exporters/wps');
-            const bytes = await exportWps(html as any, {});
-            try { extWatcherIntegration?.beginSelfWriteCurrent(target) } catch {}
-            await writeFile(target as any, bytes as any);
-          }
+          const bytes = await withPrintPreview(async el => {
+            el.querySelectorAll('.code-expand').forEach(node => node.remove())
+            if (ext === 'docx') {
+              const { exportDocx } = await import('./exporters/docx')
+              return exportDocx(el, {})
+            }
+            const { exportWps } = await import('./exporters/wps')
+            return exportWps(el.outerHTML, {})
+          })
+          try { extWatcherIntegration?.beginSelfWriteCurrent(target) } catch {}
+          await writeFile(target, bytes)
         }
         extWatcherIntegration?.finishSelfWriteCurrent(target)
         logInfo('文件导出成功', { path: target, ext });
@@ -4894,25 +5000,28 @@ async function openRecentSetAsTabs(paths: string[], active: string | null, start
   // 全部打开 + 激活完成后，以最终激活文档为准再同步一次
   // （revealAndSelect 的序号护栏保证本次调用为最终态，不被旧调用覆盖）
   try { await (window as any).flymdRevealInFileTree?.(currentFilePath || null) } catch {}
-  // 统一收尾：最近文件面板刷一次；最终激活文档的预览渲染补一次
-  // （scheduleRenderPreview 自带 150ms 去抖，与 activateTabByPathIfOpen →
-  // restoreTabState 触发的 refreshPreview 合并为一次实际渲染）
+  // 启动时还要恢复草稿，由启动流程决定最终文档的编辑引擎。
   try { await renderRecentPanel(false) } catch {}
-  try { if (!wysiwyg && mode === 'preview') scheduleRenderPreview() } catch {}
-  // 批量中有文件希望进入所见（默认所见/切库前处于所见）：对最终激活文档后台补一次切入
-  // （Milkdown 初始化是重活，放空闲期执行，避免与启动首波交互争主线程）
   const wantsWysiwyg = _batchOpenWantsWysiwyg
   _batchOpenWantsWysiwyg = false
-  if (!startup && wantsWysiwyg && !wysiwyg) {
-    const targetPath = currentFilePath
-    const openSeq = _autoWysiwygAfterOpenSeq
+  if (startup) return
+  const autoEdit = wantsWysiwyg && !wysiwyg && !isOfficePreviewTabActive() && !_currentPdfSrcUrl
+  const cm6Size = autoEdit ? cm6TargetSize() : null
+  if (cm6Size) {
+    cancelReadingPreview()
+    await setWysiwygEnabled(true, { cm6Size })
+    return
+  }
+  if (!wysiwyg && mode === 'preview') scheduleRenderPreview()
+  if (autoEdit) {
+    const shouldCommit = currentEditorGuard()
     const ricW: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 800))
     ricW(() => {
       void (async () => {
         try {
           await timedStep('批量还原后启用所见模式', () => setWysiwygEnabled(true, {
             background: true,
-            shouldCommit: () => _autoWysiwygAfterOpenSeq === openSeq && currentFilePath === targetPath && !wysiwyg,
+            shouldCommit,
           }))
         } catch (e) {
           console.error('[WYSIWYG] 批量还原后启用所见模式失败:', e)
@@ -5219,6 +5328,7 @@ try {
       if (mode === 'preview') {
         try { preview.classList.remove('hidden') } catch {}
       } else {
+        closeReadingPreview()
         if (!wysiwyg) try { preview.classList.add('hidden') } catch {}
       }
       try {
@@ -5234,7 +5344,7 @@ try {
         try { preview.classList.add('hidden') } catch {}
         try { editor.focus({ preventScroll: true } as any) } catch { try { editor.focus() } catch {} }
         try { titlebarStatusApi?.syncToggleButton() } catch {}
-        try { window.dispatchEvent(new CustomEvent('flymd:mode:changed', { detail: { mode } })) } catch {}
+        try { window.dispatchEvent(new CustomEvent('flymd:mode:changed', { detail: { mode, enteringSplit: true } })) } catch {}
         return true
       } catch {
         return false
@@ -5243,6 +5353,10 @@ try {
     // UI 刷新
     ;(window as any).flymdRefreshTitle = () => titlebarStatusApi?.refreshTitle()
     ;(window as any).flymdRefreshPreview = () => { try { scheduleRenderPreview() } catch {} }
+    ;(window as any).flymdCancelSplitPreview = () => {
+      if ((window as any).flymdGetSplitPreviewEnabled?.()) cancelReadingPreview()
+      else closeReadingPreview()
+    }
     ;(window as any).flymdScheduleRenderPreview = (opts?: RenderPreviewOptions) => { try { scheduleRenderPreview(opts) } catch {} }
     ;(window as any).flymdRefreshFileTree = async () => {
       try {
@@ -6015,6 +6129,8 @@ const toggleStickyColorPicker = stickyNotePrefsHost.toggleStickyColorPicker
 
 // 监听模式切换事件，更新专注模式侧栏背景和外圈UI颜色
 window.addEventListener('flymd:mode:changed', (ev: Event) => {
+  const enteringSplit = (ev as CustomEvent).detail?.enteringSplit
+  if (wysiwyg || (mode === 'edit' && !enteringSplit && !(window as any).flymdGetSplitPreviewEnabled?.())) closeReadingPreview()
   try { updateFocusSidebarBg() } catch {}
   // 更新外圈UI颜色（标题栏、侧栏等）跟随当前模式背景
   try {
@@ -7010,6 +7126,7 @@ function bindEvents() {
         if (mode === 'preview' && !wysiwyg) {
           const virtual = isVirtualPreviewActive()
           const total = virtual ? _virtualFindTotal : _previewFindMatches.length
+          if (total === null) { lblCount.textContent = ''; return }
           if (!total) { lblCount.textContent = '未找到'; return }
           const foundIndex = virtual ? _virtualFindIndex : _previewFindIndex
           const cur = foundIndex >= 0 ? (foundIndex + 1) : 0
@@ -7250,8 +7367,16 @@ function bindEvents() {
     _findNextFn = (fromCaret?: boolean) => { findNext(fromCaret) }
     _findPrevFn = () => { findPrev() }
 
-    _findInput?.addEventListener('input', () => updateFindCountLabel())
-    _findCase?.addEventListener('change', () => updateFindCountLabel())
+    function resetPreviewFind() {
+      _lastFind = ''
+      _previewFindIndex = -1
+      _previewFindMatches = []
+      _virtualPreview?.resetFind()
+      clearVirtualFindResult()
+      updateFindCountLabel()
+    }
+    _findInput?.addEventListener('input', resetPreviewFind)
+    _findCase?.addEventListener('change', resetPreviewFind)
     _findInput?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); if (ev.shiftKey) findPrev(); else findNext() } })
     btnPrev?.addEventListener('click', () => findPrev())
     btnNext?.addEventListener('click', () => findNext())
@@ -7268,7 +7393,10 @@ function bindEvents() {
       let sel = ''
       if (wysiwyg) { sel = String(wysiwygV2GetSelectedText() || '') }
       else { sel = editor.value.slice(editor.selectionStart >>> 0, editor.selectionEnd >>> 0) }
-      if (sel) { (_findInput as HTMLInputElement).value = sel; _lastFind = sel }
+      if (sel && _findInput && _findInput.value !== sel) {
+        _findInput.value = sel
+        _findInput.dispatchEvent(new Event('input'))
+      }
     } catch {}
     try { if (_findUpdateLabelFn) _findUpdateLabelFn() } catch {}
     _findPanel.style.display = 'block'
@@ -9581,6 +9709,7 @@ function bindEvents() {
       } catch {}
     }
 
+    let needsStartupPreview = false
     // 启动自动打开记录的文件（以库自身配置文件为准）：
     // 有库以库内 config.json 的 recent + currentFile 为准，无库回落全局最近列表；
     // 无有效项则保持空白。仅主窗口执行，且必须让位于文件关联/命令行传入的
@@ -9602,7 +9731,10 @@ function bindEvents() {
           } catch {}
           const drafts = tabsMod?.readSessionRawWithMigration()
           const { paths, active } = await timedStep('挑选启动打开文件集', () => pickRecentSetToOpen())
-          if (paths.length) await timedStep('批量打开最近文件为标签', () => openRecentSetAsTabs(paths, active, true))
+          if (paths.length) {
+            await timedStep('批量打开最近文件为标签', () => openRecentSetAsTabs(paths, active, true))
+            needsStartupPreview = true
+          }
           try { if (tabsMod) await timedStep('抢救会话未保存草稿', () => tabsMod.restoreDirtyDraftsFromSession(drafts)) } catch {}
           if (active) {
             try { if (tabsMod) await tabsMod.activateTabByPathIfOpen(active) } catch {}
@@ -9620,9 +9752,27 @@ function bindEvents() {
     }
 
     performance.mark('flymd-session-restored')
-    if (_renderPreviewTimer !== null && (mode as Mode) === 'preview' && !wysiwyg) {
-      window.clearTimeout(_renderPreviewTimer)
-      _renderPreviewTimer = null
+    // 草稿和活动标签确定后再选引擎。默认源码优先，便签、PDF 和 Office 各自接管视图。
+    let enableOnIdle = false
+    try {
+      const autoEdit = localStorage.getItem('flymd:wysiwyg:default') === 'true'
+        && localStorage.getItem('flymd:sourcemode:default') !== 'true'
+        && !stickyNoteMode && !stickyNoteStartupPath && !wysiwyg && !isOfficePreviewTabActive()
+        && !/\.pdf$/i.test(currentFilePath || '')
+      if (autoEdit && !(handledStartupOpenPath && (mode as Mode) === 'edit')) {
+        const cm6Size = cm6TargetSize()
+        if (cm6Size) {
+          cancelReadingPreview()
+          await timedStep('默认启用流畅编辑模式', () => setWysiwygEnabled(true, { cm6Size }))
+        } else {
+          enableOnIdle = true
+        }
+      }
+    } catch (e) {
+      console.error('[WYSIWYG] 检查默认所见模式设置失败:', e)
+    }
+    if ((needsStartupPreview || _renderPreviewTimer !== null) && (mode as Mode) === 'preview' && !wysiwyg) {
+      cancelReadingPreview()
       await renderPreview()
     }
     requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -9637,7 +9787,7 @@ function bindEvents() {
     }
 
     setTimeout(() => {
-      try { editor.focus() } catch {}
+      try { if (_cm6Host) _cm6Host.focus(); else editor.focus() } catch {}
       performance.mark('flymd-editor-ready')
       logInfo('打点:可输入')
     }, 0)
@@ -9651,7 +9801,7 @@ function bindEvents() {
             import('dompurify'),
             import('highlight.js/lib/core'),
           ]
-          if (autoWysiwygBlockedBySize().blocked) {
+          if (!_cm6Host && autoWysiwygBlockedBySize().blocked) {
             modules.push(import('./modes/cm6ModeHost'), import('./modes/cm6LivePreview'))
           }
           await Promise.allSettled(modules)
@@ -9680,31 +9830,16 @@ function bindEvents() {
 
     void logInfo('flyMD (飞速MarkDown) 应用初始化完成')
 
-    // 检查是否默认启用所见模式（便签模式下不启用，避免覆盖便签的阅读模式样式）
-    try {
-      const WYSIWYG_DEFAULT_KEY = 'flymd:wysiwyg:default'
-      const SOURCEMODE_DEFAULT_KEY = 'flymd:sourcemode:default'
-      const wysiwygDefault = localStorage.getItem(WYSIWYG_DEFAULT_KEY) === 'true'
-      const sourcemodeDefault = localStorage.getItem(SOURCEMODE_DEFAULT_KEY) === 'true'
-      const hasCurrentPdf = !!((currentFilePath as any) && (currentFilePath as any).toLowerCase().endsWith('.pdf'))
-
-      // 若同时存在旧数据冲突，以“源码模式默认”为优先，确保语义明确；
-      // 但若启动时已通过“打开方式”直接打开的是 PDF，则不要在这里强制切到所见模式，避免覆盖 PDF 预览。
-      const shouldEnableWysiwyg = wysiwygDefault && !sourcemodeDefault && !hasCurrentPdf
-
-      if (shouldEnableWysiwyg && !wysiwyg && !stickyNoteMode) {
-        // 具体引擎由 setWysiwygEnabled 统一路由：大文档 CM6，小文档 Milkdown。
-        const ricW: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 800))
-        ricW(async () => {
-          try {
-            await timedStep('默认启用所见模式', () => setWysiwygEnabled(true))
-          } catch (e) {
-            console.error('[WYSIWYG] 默认启用所见模式失败:', e)
-          }
-        }, { timeout: 1500 })
-      }
-    } catch (e) {
-      console.error('[WYSIWYG] 检查默认所见模式设置失败:', e)
+    if (enableOnIdle && !wysiwyg) {
+      const shouldCommit = currentEditorGuard()
+      const ricW: any = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 800))
+      ricW(async () => {
+        try {
+          await timedStep('默认启用所见模式', () => setWysiwygEnabled(true, { shouldCommit }))
+        } catch (e) {
+          console.error('[WYSIWYG] 默认启用所见模式失败:', e)
+        }
+      }, { timeout: 1500 })
     }
 
     performance.mark('flymd-background-scheduled')

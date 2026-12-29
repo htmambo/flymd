@@ -14,6 +14,15 @@ beforeEach(() => {
 })
 
 describe('Cm6ModeHost', () => {
+  it('初始化失败时移除临时宿主，源码和选区仍可用', async () => {
+    textarea.value = '测试文档'
+    textarea.setSelectionRange(1, 3)
+    await expect(Cm6ModeHost.create({ container, editor: textarea, extensions: [{} as any] })).rejects.toThrow()
+    expect(container.childElementCount).toBe(0)
+    expect(textarea.value).toBe('测试文档')
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([1, 3])
+  })
+
   it('切换标签时保留先写入的目标文本', async () => {
     textarea.value = 'A'
     const host = await Cm6ModeHost.create({ container, editor: textarea })
